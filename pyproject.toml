@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ravi"
+version = "0.1.0"
+description = "rAvI v2 data and structure pipeline for the Building My Replacement corpus"
+requires-python = ">=3.10"
+dependencies = [
+    "pandas>=2.0",
+    "pyarrow>=14",
+    "numpy>=1.24",
+    "mutagen>=1.47",
+    "soundfile>=0.12",
+    "pyloudnorm>=0.1.1",
+    "tqdm>=4.66",
+    "pytest>=8",
+]
+
+# External CLI dependency: ffmpeg / ffprobe must be on PATH.
+
+[tool.setuptools.packages.find]
+include = ["ravi*"]
+
+[tool.pytest.ini_options]
+testpaths = ["ravi/tests"]
