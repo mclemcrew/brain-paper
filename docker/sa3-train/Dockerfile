@@ -88,7 +88,7 @@ RUN if [ -n "${FLASH_ATTN_WHEEL}" ]; then \
 #     purpose: it is already in SA3's lock (6.0.3, via huggingface-hub / lightning), so the
 #     constraints file decides its version; pinning another version makes the solve fail.
 RUN uv pip install --python /opt/sa3/.venv/bin/python -c /opt/sa3/constraints.txt \
-        "boto3==1.40.50" pyyaml \
+        "boto3==1.40.50" pyyaml "matplotlib>=3.10.8" wandb pillow \
  && rm -rf /tmp/uv-cache
 
 ENV PATH=/opt/sa3/.venv/bin:${PATH} \
@@ -111,7 +111,7 @@ assert sys.version_info[:2] == (3, 10), sys.version
 assert torch.__version__.startswith("2.7.1"), torch.__version__
 assert torch.version.cuda == "12.6", torch.version.cuda
 from flash_attn import flash_attn_func, flash_attn_varlen_func  # noqa: F401
-import pytorch_lightning, dill, torchaudio, boto3, yaml, safetensors  # noqa: F401
+import pytorch_lightning, dill, torchaudio, boto3, yaml, safetensors, matplotlib, wandb, PIL  # noqa: F401
 assert pytorch_lightning.__version__ == "2.5.5", pytorch_lightning.__version__
 print("python", sys.version.split()[0], "| torch", torch.__version__, "cuda", torch.version.cuda,
       "cxx11abi", torch._C._GLIBCXX_USE_CXX11_ABI, "| flash-attn", md.version("flash-attn"),
