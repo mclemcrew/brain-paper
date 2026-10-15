@@ -331,3 +331,75 @@ def test_long_clips_warn_in_smoke_mode(tmp_path, capsys):
     assert resolved(tmp_path, smoke=True, long_clip_policy="error")["long_clip_policy"] == "error"
     with pytest.raises(ValueError):
         resolved(tmp_path, long_clip_policy="crop")
+
+
+# --------------------------------------------------------------------------- config
+
+
+def test_config_precedence_with_sagemaker_json_string_hyperparameters(tmp_path):
+    conf = tmp_path / "run.json"
+    conf.write_text(json.dumps({"arm": "fromfile", "steps": 1000, "lr": 3e-4, "rank": 8,
+                                "caption_aug": {"enabled": True, "p_lowercase": 0.1}}))
+    hp = tmp_path / "hp.json"
+    # SageMaker Python SDK: every value a string, str values JSON-encoded
+    hp.write_text(json.dumps({
+        "config": json.dumps(str(conf)),
+        "arm": '"123"',
+        "steps": "6000",
+        "lr": "1e-4",
+        "exclude_duration_conditioner": "true",
+        "caption_aug": '{"p_lowercase": 0.25}',
+        "caption_aug.p_drop_field": "0.2",
+        "caption_aug.trigger": '"007"',
+        "s3_out": '"s3://b/adapters"',
+        "resume": '"none"',
+        "data_dir": "null",
+        "sagemaker_program": "x",
+        "sagemaker_region": '"us-east-1"',
+        "_tuning_objective_metric": "loss",
+        "_anything": "1",
+    }))
+    cfg = s.load_config(None, str(hp), ["steps=400", "caption_aug.enabled=false"])
+    assert cfg["arm"] == "123" and isinstance(cfg["arm"], str)
+    assert cfg["steps"] == 400  # --set beats hyperparameters beats file
+    assert cfg["lr"] == 1e-4 and cfg["rank"] == 8  # hp beats file; file beats default
+    assert cfg["exclude_duration_conditioner"] is True
+    assert cfg["caption_aug"] == {"enabled": False, "p_lowercase": 0.25, "p_drop_field": 0.2, "trigger": "007"}
+    assert cfg["s3_out"] == "s3://b/adapters" and cfg["resume"] == "none"
+    assert cfg["data_dir"] == "null"  # paths are never coerced
+    assert cfg["_sources"]["config"] == str(conf)
+
+
+@pytest.mark.parametrize("raw", ["123", '"123"', "true", "null", "none", "1e5", "0915", "007", "B_smoke"])
+def test_string_keys_never_coerced(tmp_path, raw):
+    hp = tmp_path / "hp.json"
+    hp.write_text(json.dumps({"arm": raw, "run_id": raw}))
+    cfg = s.load_config(None, str(hp))
+    expect = json.loads(raw) if raw.startswith('"') else raw
+    assert cfg["arm"] == expect and cfg["run_id"] == expect
+
+
+def test_set_and_yaml_style_ints_for_arm(tmp_path):
+    cfg = s.load_config(hp_path=str(tmp_path / "none.json"), sets=["arm=0915", "steps=200", "resume=none"])
+    assert cfg["arm"] == "0915" and cfg["steps"] == 200 and cfg["resume"] == "none"
+    conf = tmp_path / "c.json"
+    conf.write_text(json.dumps({"arm": 123}))
+    assert s.load_config(str(conf), str(tmp_path / "none.json"))["arm"] == "123"
+
+
+def test_unknown_keys_rejected_but_underscore_hp_keys_ignored(tmp_path):
+    hp = tmp_path / "hp.json"
+    hp.write_text(json.dumps({"_tuning_objective_metric": "x"}))
+    s.load_config(None, str(hp))
+    hp.write_text(json.dumps({"stepz": "1"}))
+    with pytest.raises(ValueError, match="unknown config keys"):
+        s.load_config(None, str(hp))
+
+
+def test_exclude_string_split_on_whitespace(tmp_path):
+    cfg = resolved(tmp_path, exclude="foo  bar", include="blocks.0")
+    assert cfg["exclude"] == ["foo", "bar"] and cfg["include"] == ["blocks.0"]
+    assert s.exclude_patterns(cfg) == ["foo", "bar", "seconds_total"]
+    hp = tmp_path / "hp.json"
+    hp.write_text(json.dumps({"exclude": '["a", "b c"]'}))
+    assert s.load_config(None, str(hp))["exclude"] == ["a", "b c"]

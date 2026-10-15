@@ -136,7 +136,37 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
-def _coerce(value: Any) -> Any:
+# Keys whose value is a string (names, paths, URIs, enum choices). They are never parsed
+# as JSON/bool/None, so arm "123", run_id "true" or a path "null" stay strings. The only
+# transformation is unwrapping a JSON-encoded string, which is how the SageMaker Python
+# SDK serialises str hyperparameters ('"B"' -> 'B').
+STRING_KEYS = frozenset({
+    "arm", "run_id", "data_dir", "encoded_dir", "model", "adapter_type", "base_precision",
+    "svd_bases_path", "resume", "s3_out", "hf_token_ssm_param", "aws_region", "sa3_root",
+    "work_dir", "checkpoint_dir", "model_dir", "output_data_dir", "long_clip_policy", "config",
+    "caption_aug.field_sep", "caption_aug.join_sep", "caption_aug.trigger",
+})
+
+
+def _unwrap_json_string(value: str) -> str:
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        try:
+            out = json.loads(v)
+        except json.JSONDecodeError:
+            return value
+        if isinstance(out, str):
+            return out
+    return value
+
+
+def _coerce(value: Any, key: str | None = None) -> Any:
+    if key in STRING_KEYS:
+        if isinstance(value, str):
+            return _unwrap_json_string(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and key in ("arm", "run_id"):
+            return str(value)  # YAML `arm: 123`
+        return value
     if not isinstance(value, str):
         return value
     s = value.strip()
@@ -166,7 +196,7 @@ def _set_dotted(cfg: dict, key: str, value: Any) -> None:
 
 def _merge(cfg: dict, overrides: dict) -> None:
     for key, value in overrides.items():
-        value = _coerce(value)
+        value = _coerce(value, key)
         if "." in key:
             _set_dotted(cfg, key, value)
         elif isinstance(value, dict) and isinstance(cfg.get(key), dict):
@@ -200,11 +230,13 @@ def load_config(
     hp_file = Path(hp_path or os.environ.get("RAVI_HP_PATH", SM_HP_PATH))
     if hp_file.is_file():
         hp = json.loads(hp_file.read_text())
-    cfg_file = config_path or (_coerce(hp.get("config")) if hp.get("config") else None)
+    cfg_file = config_path or (_coerce(hp.get("config"), "config") if hp.get("config") else None)
     if cfg_file:
         _merge(cfg, _load_file(cfg_file))
-    # sagemaker_* keys are injected by the SageMaker SDK for script-mode jobs; not ours.
-    _merge(cfg, {k: v for k, v in hp.items() if k != "config" and not k.startswith("sagemaker_")})
+    # sagemaker_* keys are injected by the SageMaker SDK for script-mode jobs, and
+    # _-prefixed ones (e.g. _tuning_objective_metric) by hyperparameter tuning; not ours.
+    _merge(cfg, {k: v for k, v in hp.items()
+                 if k != "config" and not k.startswith(("sagemaker_", "_"))})
     for item in sets or []:
         if "=" not in item:
             raise ValueError(f"--set expects key=value, got {item!r}")
@@ -258,10 +290,9 @@ def resolve(cfg: dict) -> dict:
         cfg["long_clip_policy"] = "warn" if cfg["smoke"] else "error"
     if cfg["long_clip_policy"] not in ("warn", "error"):
         raise ValueError("long_clip_policy must be warn or error")
-    if cfg["include"] is not None and isinstance(cfg["include"], str):
-        cfg["include"] = [cfg["include"]]
-    if cfg["exclude"] is not None and isinstance(cfg["exclude"], str):
-        cfg["exclude"] = [cfg["exclude"]]
+    for key in ("include", "exclude"):  # "a b" -> ["a", "b"] (substring patterns have no spaces)
+        if isinstance(cfg[key], str):
+            cfg[key] = cfg[key].split() or None
 
     on_sm = Path(SM_HP_PATH).is_file() or "SM_TRAINING_ENV" in os.environ
     mode = cfg["resume"]
