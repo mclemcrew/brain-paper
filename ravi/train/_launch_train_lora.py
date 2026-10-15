@@ -50,6 +50,16 @@ def load_train_lora(sa3_root: Path):
     return module
 
 
+def validate_mask_probs(probs) -> list[float]:
+    try:
+        vals = [float(p) for p in probs]
+    except (TypeError, ValueError):
+        raise ValueError(f"inpaint mask probabilities must be a list of numbers: {probs!r}") from None
+    if len(vals) not in (3, 4) or any(v < 0 for v in vals) or abs(sum(vals) - 1.0) > 1e-6:
+        raise ValueError(f"inpaint mask probabilities must be 3 or 4 non-negative values summing to 1: {probs}")
+    return vals
+
+
 def patch_inpaint_mask_probs(module, probs: list[float]) -> None:
     """Override ``inpainting_config`` (train_lora.py:179) without editing upstream.
 
@@ -57,8 +67,7 @@ def patch_inpaint_mask_probs(module, probs: list[float]) -> None:
     = [RANDOM_SEGMENTS, FULL_MASK, CAUSAL_MASK] (stable_audio_3/models/inpainting.py:164-172).
     A 4-element list adds RANDOM_SPANS. Only used for the mask-aware ablation.
     """
-    if len(probs) not in (3, 4) or abs(sum(probs) - 1.0) > 1e-6:
-        raise ValueError(f"inpaint mask probabilities must be 3 or 4 values summing to 1: {probs}")
+    probs = validate_mask_probs(probs)
     base = module.DiffusionCondTrainingWrapper
 
     class PatchedWrapper(base):  # type: ignore[misc, valid-type]

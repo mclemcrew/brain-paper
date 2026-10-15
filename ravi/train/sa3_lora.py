@@ -285,6 +285,10 @@ def resolve(cfg: dict) -> dict:
     cfg["caption_aug"] = aug.to_dict()
     if aug.enabled and cfg["num_workers"] < 1:
         raise ValueError("caption augmentation only runs in DataLoader workers; set num_workers >= 1")
+    if cfg["inpaint_mask_type_probabilities"] is not None:
+        from ravi.train._launch_train_lora import validate_mask_probs
+
+        cfg["inpaint_mask_type_probabilities"] = validate_mask_probs(cfg["inpaint_mask_type_probabilities"])
     cfg["smoke"] = bool(cfg["smoke"])
     if cfg["long_clip_policy"] is None:
         cfg["long_clip_policy"] = "warn" if cfg["smoke"] else "error"

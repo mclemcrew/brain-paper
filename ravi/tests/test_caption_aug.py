@@ -305,3 +305,14 @@ def test_hook_main_process_checks_trigger(tmp_path, monkeypatch):
     monkeypatch.setattr(ca, "_in_dataloader_worker", lambda: False)
     with pytest.raises(ValueError, match="trigger"):
         CaptionAugHook(on())({"path": str(wav)})
+
+
+def test_golden_upstream_caption_fn_matches():
+    """The pinned upstream caption reader is the one CaptionAugHook re-implements."""
+    import os
+    from pathlib import Path
+
+    root = os.environ.get("SA3_ROOT")
+    if not root or not (Path(root) / "scripts" / "train_lora.py").is_file():
+        pytest.skip("SA3_ROOT not set (point it at a stable-audio-3 checkout)")
+    ca.verify_upstream_caption_fn(Path(root) / "scripts" / "train_lora.py")

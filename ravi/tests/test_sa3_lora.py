@@ -631,3 +631,36 @@ def test_child_killed_if_wrapper_raises(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="boom"):
         run()
     assert procs[0].poll() is not None
+
+
+# --------------------------------------------------------------------------- upstream contract
+
+
+def _upstream_train_lora() -> Path:
+    import os
+
+    root = os.environ.get("SA3_ROOT")
+    if not root:
+        pytest.skip("SA3_ROOT not set (point it at a stable-audio-3 checkout)")
+    path = Path(root) / "scripts" / "train_lora.py"
+    if not path.is_file():
+        pytest.skip(f"{path} not found")
+    return path
+
+
+def test_every_emitted_flag_exists_in_upstream_train_lora(tmp_path):
+    import re
+
+    src = _upstream_train_lora().read_text()  # read as text only; never imported
+    upstream = set(re.findall(r"""add_argument\(\s*["'](--[A-Za-z0-9_-]+)["']""", src))
+    assert {"--model", "--data_dir", "--steps", "--lora_checkpoint"} <= upstream
+    full = resolved(tmp_path, lora_alpha=8, include=["blocks"], exclude=["foo"], svd_bases_path="/x.pt",
+                    dropout=0.1)
+    enc = resolved(tmp_path, data_dir=None, encoded_dir=str(tmp_path / "enc"))
+    emitted = set()
+    for cfg in (full, enc):
+        argv = s.build_train_lora_argv(cfg, tmp_path / "save", 100, 7, "/ck.ckpt")
+        emitted |= {a for a in argv if a.startswith("--")}
+    missing = emitted - upstream
+    assert not missing, f"flags not accepted by upstream train_lora.py: {sorted(missing)}"
+    assert {"--lora_alpha", "--include", "--exclude", "--svd_bases_path", "--encoded_dir"} <= emitted
