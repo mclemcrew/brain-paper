@@ -110,7 +110,7 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
     <div class="facts">
       <span class="k">adapter:</span> 3k steps (tier 0) and 6k steps (tier 1), 2.7 h each on an L40S<br>
       <span class="k">tier 0, 20 prompts:</span> CLAP text adherence <b>0.41 → 0.35</b> with the adapter at full strength<br>
-      <span class="k">tier 1:</span> 218 clips rendered; distance metrics pending the final pass
+      <span class="k">tier 1 (109 prompts, PCA-64):</span> FAD∞ to corpus <b>0.140</b> vs base 0.165 (floor 0.055); KAD 3.96 vs 4.45; CLAP text 0.31 vs 0.35
     </div>
   </div>
 
@@ -163,7 +163,7 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
     <div class="facts">
       <span class="k">tier 0 go/no-go, 20 regions:</span> adapter at full strength vs base: region similarity <b>−0.0005</b> (p 0.84), seam <b>+0.002</b> (p 0.93), key agreement <b>+3/10</b> (p 0.25) → <b>GO</b><br>
       <span class="k">anchors:</span> base 0.82 vs lower anchor 0.52 vs upper 1.00 (CLAP region similarity)<br>
-      <span class="k">tier 1:</span> 157 regions × 2 seeds queued behind arm A
+      <span class="k">tier 1 (103 tracks paired):</span> region sim <b>+0.011</b> CLAP / +0.009 MERT vs base (ns), seams −0.003 (p .08). Survives the adapter.
     </div>
   </div>
 </div>
@@ -172,8 +172,8 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
 <div class="row">
   <div class="rowlabel">E · caption + structure<small>B ␞ sections: intro, verse, transition, verse, outro</small></div>
 
-  <div class="cell queued">
-    <span class="badge">QUEUED</span>
+  <div class="cell done">
+    <span class="badge">DONE</span>
     <svg class="diagram" viewBox="0 0 560 170" role="img" aria-label="text to music pipeline, caption arm E">
       <rect x="6" y="12" width="150" height="70" rx="6" fill="#fff" stroke="#999"/>
       <text x="81" y="32" text-anchor="middle" font-size="10.5" font-family="ui-monospace,Menlo,monospace">rvkr, fast-paced electro</text>
@@ -201,14 +201,13 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
       <line x1="524" y1="52" x2="524" y2="98" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/>
     </svg>
     <div class="facts">
-      <span class="k">adapter:</span> 6k steps, done<br>
-      <span class="k">question:</span> does a section list in the caption change what the model generates from text alone?<br>
-      <span class="k">evaluation:</span> queued in the tier-1 grid, with and without the list at prompt time
+      <span class="k">tier 1:</span> prompted without the list: FAD∞ <b>0.135</b> (best of all arms), KAD 3.88; prompted with it: 0.151 / 4.51<br>
+      <span class="k">reading:</span> training on section lists is neutral; putting the list in the prompt does not help text-to-music either
     </div>
   </div>
 
-  <div class="cell queued">
-    <span class="badge">QUEUED</span>
+  <div class="cell done">
+    <span class="badge">DONE</span>
     <svg class="diagram" viewBox="0 0 560 170" role="img" aria-label="section regeneration pipeline, caption arm E">
       <g transform="translate(6,16)">
         <rect x="0" y="0" width="46" height="26" fill="var(--keep)"/><rect x="46" y="0" width="60" height="26" fill="var(--regen)"/><rect x="106" y="0" width="44" height="26" fill="var(--keep)"/>
@@ -248,9 +247,8 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
       <line x1="524" y1="52" x2="524" y2="102" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/>
     </svg>
     <div class="facts">
-      <span class="k">the cell the paper hinges on:</span> does naming the sections help the model regenerate one coherently?<br>
-      <span class="k">design:</span> 2 × 2 with arm B — adapter {B, E} × prompt {without, with the section list} — separates what training learned from what the prompt supplies<br>
-      <span class="k">status:</span> adapter done; grid queued; 157 regions × 2 seeds
+      <span class="k">answer:</span> <b>no.</b> A section list in the prompt makes the regenerated section slightly <em>less</em> like the original, for base and every adapter (MERT −0.013 to −0.020, p .03 → .002). Training on lists (E) vs plain captions (B), same prompt: no difference (p .16–.23)<br>
+      <span class="k">so:</span> structure earns its place in <em>finding</em> the section (SongFormer), not as text control
     </div>
   </div>
 </div>
@@ -273,7 +271,7 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
 </div>
 <div class="row">
   <div class="rowlabel">section regeneration</div>
-  <div class="cell run"><span class="badge">RUNNING</span><div class="facts">Tier-1 grid in progress: 314 regions done, 122 / 218 generations. Evaluated with and without a section list added to the prompt.</div></div>
+  <div class="cell done"><span class="badge">DONE</span><div class="facts">Inpaint: +0.015 CLAP vs base (p .03), fine. Text-to-music: <b>collapses</b> — FAD∞ 0.40 vs base 0.165, CLAP text 0.14: with no words to anchor on, the adapter overfits a narrow style and ignores the prompt.</div></div>
   <div class="cell notrun"><span class="badge">NOT RUN</span><div class="facts">Follows the adapter.</div></div>
   <div class="cell notrun"><span class="badge">NOT RUN</span><div class="facts">Follows the adapters.</div></div>
 </div>
@@ -283,9 +281,9 @@ h2{font-size:17px;font-weight:500;margin:40px 0 14px}
 <h2>Second model: ACE-Step 1.5 (same arms B and E, "repaint" instead of inpainting)</h2>
 <div class="row" style="grid-template-columns:150px 1fr 1fr">
   <div class="rowlabel">ACE-Step 1.5<small>2B DiT · turbo · MIT</small></div>
-  <div class="cell run"><span class="badge">SMOKE QUEUED</span>
+  <div class="cell done"><span class="badge">SMOKE PASSED</span>
     <svg class="diagram" viewBox="0 0 560 120"><rect x="6" y="40" width="130" height="40" rx="6" fill="#fff" stroke="#999"/><text x="71" y="58" text-anchor="middle" font-size="10.5" font-family="ui-monospace,Menlo,monospace">caption.txt + lyrics</text><text x="71" y="72" text-anchor="middle" font-size="10.5" font-family="ui-monospace,Menlo,monospace">[Instrumental] / [verse]…</text><line x1="138" y1="60" x2="178" y2="60" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/><rect x="180" y="40" width="80" height="40" rx="5" fill="var(--enc)" stroke="var(--enc-stroke)"/><text x="220" y="64" text-anchor="middle" font-size="11">text + lyric enc</text><line x1="262" y1="60" x2="292" y2="60" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/><use href="#dit" x="294" y="12"/><text x="342" y="66" text-anchor="middle" font-size="13">DiT 2B</text><rect x="322" y="78" width="40" height="16" rx="3" fill="#fff" stroke="var(--lora)" stroke-width="1.5"/><text x="342" y="90" text-anchor="middle" font-size="10" fill="var(--lora)">LoRA r64</text><line x1="392" y1="60" x2="422" y2="60" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/><rect x="424" y="40" width="60" height="40" rx="5" fill="var(--vae)" stroke="var(--vae-stroke)"/><text x="454" y="64" text-anchor="middle" font-size="11">VAE 48k</text><line x1="486" y1="60" x2="516" y2="60" stroke="#333" stroke-width="1.5" marker-end="url(#arr)"/><use href="#wave" x="518" y="28" transform="scale(0.5)"/></svg>
-    <div class="facts">Image built, weights downloading; 100-step smoke and repaint check run after the tier-1 evaluation frees the GPU. Its LoRA trainer only teaches full-clip generation, so during repaint the adapter is a style prior, not a repaint skill. That contrast with Stable Audio 3 is itself a result.</div></div>
+    <div class="facts">100-step smoke done (loss 1.92 → 0.99, flash-attn on). Repaint keeps audio outside the mask exact; one check (scale 0 ≡ no adapter) still being diagnosed before strengths are compared. Its LoRA trainer only teaches full-clip generation, so during repaint the adapter is a style prior, not a repaint skill. That contrast with Stable Audio 3 is itself a result.</div></div>
   <div class="cell notrun"><span class="badge">NOT RUN</span><div class="facts">YuE (v1 / v2) was dropped: v2 is whole-song with no section edit; v1 needs lyrics and an 80 GB class GPU for full songs.</div></div>
 </div>
 
