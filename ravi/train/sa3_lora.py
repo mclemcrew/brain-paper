@@ -1,0 +1,967 @@
+"""Run Stable Audio 3 LoRA training (upstream ``scripts/train_lora.py``) for one caption arm.
+
+Entry point of the ``ravi-sa3-train`` image (``ENTRYPOINT ["python", "-m", "ravi.train.sa3_lora"]``).
+Works the same under ``docker run`` on EC2 and as a SageMaker Training Job.
+
+Configuration, lowest to highest precedence:
+  1. built-in defaults (:data:`DEFAULTS`)
+  2. ``--config FILE`` (YAML or JSON), or a ``config`` key in hyperparameters.json
+  3. SageMaker ``/opt/ml/input/config/hyperparameters.json`` (values may be JSON-encoded
+     strings; dotted keys like ``caption_aug.p_lowercase`` set nested values)
+  4. ``--set key=value`` and ``--s3-out URI`` on the command line
+
+What a run does:
+  * preflight: every audio file in the data dir has a non-empty sibling ``.txt``
+    (upstream silently swaps in a random other clip when one is missing,
+    ``train_lora.py:79-80`` + ``stable_audio_3/data/dataset.py:297-298``), clip lengths
+    vs ``--duration``, CUDA visible, flash-attn importable (upstream silently falls back
+    without it, ``stable_audio_3/models/transformer.py:22-36``);
+  * builds the train_lora.py argv and runs it in a child process through
+    :mod:`ravi.train._launch_train_lora`, which installs the caption augmentation hook;
+  * after each Lightning checkpoint (``*.ckpt``, LoRA tensors + ``lora_config`` only,
+    ``stable_audio_3/training/diffusion.py:634-641``) converts it to ``.safetensors``
+    with upstream's ``convert_lora_ckpt_to_safetensors``, writes it to the checkpoint dir
+    (``/opt/ml/checkpoints``) and, if ``s3_out`` is set, uploads it with boto3;
+  * copies demo WAVs (written by upstream to the child's CWD,
+    ``diffusion.py:937-939``) to the output dir and S3;
+  * writes ``run_meta.json`` (argv, SA3 commit, versions, start/end, checkpoints,
+    loss curve from Lightning's CSV logger) after every checkpoint and at the end.
+
+Resume: upstream checkpoints hold only LoRA weights; ``on_save_checkpoint`` clears the
+optimizer state and step counter (``diffusion.py:634-641``), so Lightning cannot resume
+them. ``--lora_checkpoint`` (``train_lora.py:143-145, 362-366``) is a *weights-only warm
+start*: AdamW moments restart from zero and the step counter from 0. With
+``resume: auto`` this wrapper finds the newest ``{arm}_step{N}.safetensors`` (local
+checkpoint dir, then S3), trains ``steps - N`` more steps with seed ``seed + N`` and
+renames new checkpoints with the ``N`` offset. Upstream's LR is constant (no scheduler in
+``train_lora.py:155-166``), so the LR schedule is unaffected; the optimizer reset is not.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from ravi.train.caption_aug import CaptionAugConfig
+
+# --------------------------------------------------------------------------- config
+
+SA3_DEFAULT_ROOT = "/opt/sa3"
+SM_HP_PATH = "/opt/ml/input/config/hyperparameters.json"
+
+ADAPTER_TYPES = (
+    "lora", "dora", "dora-rows", "dora-cols", "bora",
+    "lora-xs", "dora-rows-xs", "dora-cols-xs", "bora-xs",
+)  # train_lora.py:318-331
+BASE_MODELS = ("medium-base", "small-music-base", "small-sfx-base")  # model_configs.py:109-111
+AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".aif", ".opus")  # data/dataset.py:91
+# The duration conditioner, named as in docs/workflows/lora.md:91-95,115
+# ("conditioners.seconds_total.embedder.embedding.1").
+DURATION_CONDITIONER_PATTERN = "seconds_total"
+
+DEFAULTS: dict[str, Any] = {
+    "arm": "unnamed",
+    "run_id": None,
+    "data_dir": None,  # falls back to SM_CHANNEL_TRAIN
+    "encoded_dir": None,
+    "model": "medium-base",
+    "rank": 16,
+    "lora_alpha": None,  # upstream default: = rank
+    "adapter_type": "dora-rows",
+    "dropout": 0.0,
+    "lr": 1e-4,
+    "steps": 6000,
+    "batch_size": 1,
+    "duration": 47.0,
+    "seed": 42,
+    "checkpoint_every": 500,
+    "demo_every": 500,
+    "log_every": 50,
+    "num_workers": 3,  # g6e.xlarge has 4 vCPUs; upstream default 8
+    "base_precision": "bf16",
+    "exclude_duration_conditioner": True,
+    "include": None,
+    "exclude": None,  # extra patterns on top of the duration conditioner
+    "svd_bases_path": None,
+    "resume": "auto",  # auto | none | <path or s3:// uri to a {arm}_step{N}.safetensors>
+    "resume_step": None,  # required when resume is a path without _step{N} in its name
+    "s3_out": None,  # s3://bucket/prefix ; run files go to {s3_out}/{arm}/...
+    "caption_aug": {},  # CaptionAugConfig fields
+    "inpaint_mask_type_probabilities": None,  # None = upstream [0.1, 0.8, 0.1]
+    "hf_token_ssm_param": None,  # e.g. /uaudio/hf_token ; used only if HF_TOKEN unset
+    "aws_region": None,
+    "require_cuda": True,
+    "require_flash_attn": True,
+    "long_clip_policy": "warn",  # warn | error  (longer clips are random-cropped upstream)
+    "sample_rate": 44100,  # preflight only; the trainer reads it from the model config
+    "downsampling_ratio": 4096,  # preflight only (docs/workflows/autoencoder.md:19)
+    "sa3_root": None,  # SA3_ROOT env or /opt/sa3
+    "work_dir": None,
+    "checkpoint_dir": None,
+    "model_dir": None,
+    "output_data_dir": None,
+    "poll_seconds": 15,
+}
+
+
+def _coerce(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    try:
+        return json.loads(s)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    low = s.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    if low in ("none", "null", "~"):
+        return None
+    return s
+
+
+def _set_dotted(cfg: dict, key: str, value: Any) -> None:
+    parts = key.split(".")
+    node = cfg
+    for part in parts[:-1]:
+        if not isinstance(node.get(part), dict):
+            node[part] = {}
+        node = node[part]
+    node[parts[-1]] = value
+
+
+def _merge(cfg: dict, overrides: dict) -> None:
+    for key, value in overrides.items():
+        value = _coerce(value)
+        if "." in key:
+            _set_dotted(cfg, key, value)
+        elif isinstance(value, dict) and isinstance(cfg.get(key), dict):
+            cfg[key] = {**cfg[key], **value}
+        else:
+            cfg[key] = value
+
+
+def _load_file(path: str | Path) -> dict:
+    path = Path(path)
+    text = path.read_text()
+    if path.suffix.lower() in (".yaml", ".yml"):
+        import yaml  # installed in the image
+
+        data = yaml.safe_load(text) or {}
+    else:
+        data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a mapping")
+    return data
+
+
+def load_config(
+    config_path: str | None = None,
+    hp_path: str | None = None,
+    sets: list[str] | None = None,
+    s3_out: str | None = None,
+) -> dict:
+    cfg = copy.deepcopy(DEFAULTS)
+    hp: dict = {}
+    hp_file = Path(hp_path or os.environ.get("RAVI_HP_PATH", SM_HP_PATH))
+    if hp_file.is_file():
+        hp = json.loads(hp_file.read_text())
+    cfg_file = config_path or (_coerce(hp.get("config")) if hp.get("config") else None)
+    if cfg_file:
+        _merge(cfg, _load_file(cfg_file))
+    # sagemaker_* keys are injected by the SageMaker SDK for script-mode jobs; not ours.
+    _merge(cfg, {k: v for k, v in hp.items() if k != "config" and not k.startswith("sagemaker_")})
+    for item in sets or []:
+        if "=" not in item:
+            raise ValueError(f"--set expects key=value, got {item!r}")
+        k, v = item.split("=", 1)
+        _merge(cfg, {k.strip(): v})
+    if s3_out:
+        cfg["s3_out"] = s3_out
+    unknown = set(cfg) - set(DEFAULTS)
+    if unknown:
+        raise ValueError(f"unknown config keys: {sorted(unknown)}")
+    cfg["_sources"] = {
+        "config": str(cfg_file) if cfg_file else None,
+        "hyperparameters": str(hp_file) if hp else None,
+        "sets": list(sets or []),
+    }
+    return cfg
+
+
+def resolve(cfg: dict) -> dict:
+    """Fill environment-dependent defaults and validate."""
+    cfg = copy.deepcopy(cfg)
+    if not cfg["data_dir"] and not cfg["encoded_dir"]:
+        cfg["data_dir"] = os.environ.get("SM_CHANNEL_TRAIN")
+    if bool(cfg["data_dir"]) == bool(cfg["encoded_dir"]):
+        raise ValueError("exactly one of data_dir (or SM_CHANNEL_TRAIN) / encoded_dir is required")
+    if cfg["model"] not in BASE_MODELS:
+        raise ValueError(f"train_lora.py only accepts base models {BASE_MODELS}, got {cfg['model']!r}")
+    if cfg["adapter_type"] not in ADAPTER_TYPES:
+        raise ValueError(f"adapter_type {cfg['adapter_type']!r} not in {ADAPTER_TYPES}")
+    for key in ("steps", "checkpoint_every", "demo_every", "log_every", "rank", "batch_size"):
+        cfg[key] = int(cfg[key])
+        if cfg[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    cfg["num_workers"] = int(cfg["num_workers"])
+    cfg["seed"] = int(cfg["seed"])
+    cfg["lr"] = float(cfg["lr"])
+    cfg["duration"] = float(cfg["duration"])
+    if cfg["steps"] % cfg["checkpoint_every"]:
+        # ModelCheckpoint(every_n_train_steps=...) (train_lora.py:224-226) never saves at
+        # the end of training, so a non-multiple loses the final weights.
+        raise ValueError(
+            f"steps={cfg['steps']} must be a multiple of checkpoint_every={cfg['checkpoint_every']}: "
+            "upstream only saves every checkpoint_every steps, never at the end"
+        )
+    aug = CaptionAugConfig.from_dict(cfg["caption_aug"])
+    cfg["caption_aug"] = aug.to_dict()
+    if aug.enabled and cfg["num_workers"] < 1:
+        raise ValueError("caption augmentation only runs in DataLoader workers; set num_workers >= 1")
+    if cfg["long_clip_policy"] not in ("warn", "error"):
+        raise ValueError("long_clip_policy must be warn or error")
+    if cfg["include"] is not None and isinstance(cfg["include"], str):
+        cfg["include"] = [cfg["include"]]
+    if cfg["exclude"] is not None and isinstance(cfg["exclude"], str):
+        cfg["exclude"] = [cfg["exclude"]]
+
+    on_sm = Path(SM_HP_PATH).is_file() or "SM_TRAINING_ENV" in os.environ
+    cfg["sa3_root"] = cfg["sa3_root"] or os.environ.get("SA3_ROOT", SA3_DEFAULT_ROOT)
+    if not cfg["run_id"]:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        cfg["run_id"] = os.environ.get("TRAINING_JOB_NAME") or f"{cfg['arm']}-{stamp}"
+    cfg["checkpoint_dir"] = cfg["checkpoint_dir"] or "/opt/ml/checkpoints"
+    cfg["model_dir"] = cfg["model_dir"] or os.environ.get("SM_MODEL_DIR", "/opt/ml/model")
+    cfg["output_data_dir"] = cfg["output_data_dir"] or os.environ.get(
+        "SM_OUTPUT_DATA_DIR", "/opt/ml/output/data"
+    )
+    cfg["work_dir"] = cfg["work_dir"] or os.environ.get("RAVI_WORK_DIR") or "/opt/ml/ravi_work"
+    cfg["_on_sagemaker"] = on_sm
+    return cfg
+
+
+# --------------------------------------------------------------------------- argv
+
+
+def exclude_patterns(cfg: dict) -> list[str]:
+    patterns = list(cfg.get("exclude") or [])
+    if cfg["exclude_duration_conditioner"] and DURATION_CONDITIONER_PATTERN not in patterns:
+        patterns.append(DURATION_CONDITIONER_PATTERN)
+    return patterns
+
+
+def build_train_lora_argv(
+    cfg: dict, save_dir: Path, steps: int, seed: int, lora_checkpoint: str | None
+) -> list[str]:
+    """argv for scripts/train_lora.py; every flag exists in train_lora.py:300-383."""
+    argv = ["--model", cfg["model"]]
+    if cfg["data_dir"]:
+        argv += ["--data_dir", str(cfg["data_dir"])]
+    else:
+        argv += ["--encoded_dir", str(cfg["encoded_dir"])]
+    argv += [
+        "--rank", str(cfg["rank"]),
+        "--adapter_type", cfg["adapter_type"],
+        "--dropout", repr(float(cfg["dropout"])),
+        "--base_precision", cfg["base_precision"],
+        "--lr", repr(cfg["lr"]),
+        "--steps", str(steps),
+        "--batch_size", str(cfg["batch_size"]),
+        "--duration", repr(cfg["duration"]),
+        "--seed", str(seed),
+        "--logger", "csv",
+        "--name", str(cfg["arm"]),
+        "--save_dir", str(save_dir),
+        "--checkpoint_every", str(cfg["checkpoint_every"]),
+        "--log_every", str(cfg["log_every"]),
+        "--demo_every", str(cfg["demo_every"]),
+        "--num_workers", str(cfg["num_workers"]),
+    ]
+    if cfg["lora_alpha"] is not None:
+        argv += ["--lora_alpha", repr(float(cfg["lora_alpha"]))]
+    if cfg["include"]:
+        argv += ["--include", *map(str, cfg["include"])]
+    excl = exclude_patterns(cfg)
+    if excl:
+        argv += ["--exclude", *excl]
+    if cfg["svd_bases_path"]:
+        argv += ["--svd_bases_path", str(cfg["svd_bases_path"])]
+    if lora_checkpoint:
+        argv += ["--lora_checkpoint", str(lora_checkpoint)]
+    return argv
+
+
+def build_child_cmd(cfg: dict, train_argv: list[str]) -> list[str]:
+    cmd = [sys.executable, "-m", "ravi.train._launch_train_lora", "--sa3-root", str(cfg["sa3_root"])]
+    aug = CaptionAugConfig.from_dict(cfg["caption_aug"])
+    if aug.enabled:
+        cmd += ["--caption-aug-json", aug.to_json()]
+    if cfg["inpaint_mask_type_probabilities"] is not None:
+        cmd += ["--inpaint-mask-probs", json.dumps(list(cfg["inpaint_mask_type_probabilities"]))]
+    return cmd + ["--", *train_argv]
+
+
+# --------------------------------------------------------------------------- preflight
+
+
+def list_audio_files(data_dir: Path) -> list[Path]:
+    """Same file discovery as upstream get_audio_filenames (data/dataset.py:88-116)."""
+    filelist = data_dir / "filelist.txt"
+    if filelist.exists():
+        return [data_dir / line.strip() for line in filelist.read_text().splitlines() if line.strip()]
+    out = []
+    for root, _dirs, files in os.walk(data_dir):
+        for name in files:
+            if name.startswith("."):
+                continue
+            if os.path.splitext(name)[1].lower() in AUDIO_EXTS:
+                out.append(Path(root) / name)
+    return sorted(out)
+
+
+def scan_dataset(cfg: dict) -> dict:
+    """Validate the data dir the way the upstream loader will see it."""
+    sr = int(cfg["sample_rate"])
+    ds = int(cfg["downsampling_ratio"])
+    sample_size = (int(cfg["duration"] * sr) // ds) * ds  # train_lora.py:105
+    summary: dict[str, Any] = {
+        "sample_size": sample_size,
+        "window_seconds": sample_size / sr,
+        "used_filelist": False,
+    }
+    if cfg["encoded_dir"]:
+        root = Path(cfg["encoded_dir"])
+        npys = [p for p in root.rglob("*.npy") if p.name != "silence.npy"]
+        missing = [str(p) for p in npys if not p.with_suffix(".json").exists()]
+        no_prompt = []
+        for p in npys:
+            j = p.with_suffix(".json")
+            if j.exists():
+                md = json.loads(j.read_text())
+                if not isinstance(md.get("prompt"), str) or not md["prompt"].strip():
+                    no_prompt.append(str(j))
+        summary.update(n_items=len(npys), missing_json=missing[:20], missing_prompt=no_prompt[:20])
+        if missing or no_prompt:
+            raise ValueError(f"encoded_dir problems: {len(missing)} missing .json, {len(no_prompt)} without prompt")
+        if len(npys) < 4:
+            raise ValueError("need >= 4 items: the demo DataLoader uses batch_size=4, drop_last=True (train_lora.py:228-238)")
+        return summary
+
+    root = Path(cfg["data_dir"])
+    if not root.is_dir():
+        raise FileNotFoundError(f"data_dir {root} does not exist")
+    summary["used_filelist"] = (root / "filelist.txt").exists()
+    files = list_audio_files(root)
+    missing_txt, empty_txt, durations = [], [], {}
+    for f in files:
+        txt = f.with_suffix(".txt")  # same rule as train_lora.py:78
+        if not txt.exists():
+            missing_txt.append(str(f))
+        elif not txt.read_text().strip():
+            empty_txt.append(str(f))
+    try:
+        import soundfile as sf
+    except ImportError:
+        sf = None
+    unreadable = []
+    for f in files:
+        if sf is None:
+            break
+        try:
+            info = sf.info(str(f))
+            # length after upstream resampling to the model rate (dataset.py:237-239)
+            durations[str(f)] = info.frames * sr / info.samplerate
+        except Exception:  # mp3/opus on old libsndfile: no duration, not fatal
+            unreadable.append(str(f))
+    tol = int(0.1 * sr)
+    n_long = sum(1 for n in durations.values() if n > sample_size + tol)
+    n_short = sum(1 for n in durations.values() if n < sample_size - tol)
+    secs = sorted(n / sr for n in durations.values())
+    summary.update(
+        n_audio=len(files),
+        missing_txt=missing_txt[:20],
+        n_missing_txt=len(missing_txt),
+        empty_txt=empty_txt[:20],
+        n_empty_txt=len(empty_txt),
+        n_duration_unknown=len(files) - len(durations),
+        n_longer_than_window=n_long,  # random-cropped upstream (data/utils.py:42-43)
+        n_shorter_than_window=n_short,  # zero-padded + attention-masked (data/utils.py:64-71)
+        seconds_min=secs[0] if secs else None,
+        seconds_median=secs[len(secs) // 2] if secs else None,
+        seconds_max=secs[-1] if secs else None,
+    )
+    if len(files) < 4:
+        raise ValueError("need >= 4 clips: the demo DataLoader uses batch_size=4, drop_last=True (train_lora.py:228-238)")
+    if missing_txt or empty_txt:
+        raise ValueError(
+            f"{len(missing_txt)} clips without .txt and {len(empty_txt)} with an empty caption, e.g. "
+            f"{(missing_txt + empty_txt)[:3]}. Upstream would silently replace them with random other clips."
+        )
+    if n_long:
+        msg = (
+            f"{n_long} clips are longer than the {sample_size / sr:.3f}s window: upstream random-crops them "
+            "and conditions seconds_total on the FULL file length (data/utils.py:42-52)"
+        )
+        if cfg["long_clip_policy"] == "error":
+            raise ValueError(msg)
+        print(f"[ravi] WARNING: {msg}", flush=True)
+    return summary
+
+
+ENV_CHECK = r"""
+import json, sys, importlib.metadata as md
+out = {"python": sys.version.split()[0]}
+import torch
+out.update(torch=torch.__version__, torch_cuda=torch.version.cuda, cuda_available=torch.cuda.is_available())
+if torch.cuda.is_available():
+    out["gpu"] = torch.cuda.get_device_name(0)
+    out["gpu_capability"] = list(torch.cuda.get_device_capability(0))
+for pkg in ("flash-attn", "pytorch-lightning", "transformers", "torchaudio", "stable-audio-3"):
+    try:
+        out[pkg] = md.version(pkg)
+    except md.PackageNotFoundError:
+        out[pkg] = None
+try:
+    from flash_attn import flash_attn_func, flash_attn_varlen_func  # both used by transformer.py:23,31
+    from flash_attn.bert_padding import pad_input, unpad_input, index_first_axis
+    out["flash_attn_import"] = "ok"
+except Exception as e:
+    out["flash_attn_import"] = f"{type(e).__name__}: {e}"
+print("RAVI_ENV " + json.dumps(out))
+"""
+
+
+def check_environment(cfg: dict) -> dict:
+    res = subprocess.run([sys.executable, "-c", ENV_CHECK], capture_output=True, text=True)
+    line = next((l for l in res.stdout.splitlines() if l.startswith("RAVI_ENV ")), None)
+    if res.returncode or line is None:
+        raise RuntimeError(f"environment check failed:\n{res.stdout}\n{res.stderr}")
+    env = json.loads(line[len("RAVI_ENV "):])
+    if cfg["require_cuda"] and not env["cuda_available"]:
+        raise RuntimeError("CUDA not available; train_lora.py would silently train on CPU (train_lora.py:97-99)")
+    if cfg["require_flash_attn"] and env["flash_attn_import"] != "ok":
+        raise RuntimeError(
+            "flash-attn not importable (" + env["flash_attn_import"] + "); SA3 Medium requires it "
+            "and stable_audio_3/models/transformer.py:22-36 silently disables it"
+        )
+    return env
+
+
+def sa3_commit(sa3_root: str) -> str | None:
+    if os.environ.get("SA3_COMMIT"):
+        return os.environ["SA3_COMMIT"]
+    marker = Path(sa3_root) / ".sa3_commit"
+    if marker.is_file():
+        return marker.read_text().strip()
+    try:
+        return subprocess.run(
+            ["git", "-C", sa3_root, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except Exception:
+        return None
+
+
+def ensure_hf_token(cfg: dict, env: dict) -> None:
+    if env.get("HF_TOKEN") or env.get("HUGGING_FACE_HUB_TOKEN") or not cfg["hf_token_ssm_param"]:
+        return
+    import boto3
+
+    ssm = boto3.client("ssm", region_name=cfg["aws_region"]) if cfg["aws_region"] else boto3.client("ssm")
+    value = ssm.get_parameter(Name=cfg["hf_token_ssm_param"], WithDecryption=True)["Parameter"]["Value"]
+    env["HF_TOKEN"] = value  # child env only; never logged or written to run_meta
+
+
+# --------------------------------------------------------------------------- S3
+
+
+def split_s3(uri: str) -> tuple[str, str]:
+    m = re.match(r"^s3://([^/]+)/?(.*)$", uri)
+    if not m:
+        raise ValueError(f"not an s3 uri: {uri}")
+    return m.group(1), m.group(2).strip("/")
+
+
+class S3Sink:
+    def __init__(self, base_uri: str | None, arm: str, region: str | None):
+        self.enabled = bool(base_uri)
+        self.errors: list[str] = []
+        if not self.enabled:
+            return
+        import boto3
+
+        self.bucket, prefix = split_s3(base_uri)
+        self.prefix = "/".join(p for p in (prefix, str(arm)) if p)
+        self.client = boto3.client("s3", region_name=region) if region else boto3.client("s3")
+
+    def uri(self, rel: str) -> str | None:
+        return f"s3://{self.bucket}/{self.prefix}/{rel}" if self.enabled else None
+
+    def upload(self, path: Path, rel: str) -> str | None:
+        if not self.enabled:
+            return None
+        try:
+            self.client.upload_file(str(path), self.bucket, f"{self.prefix}/{rel}")
+            return self.uri(rel)
+        except Exception as e:  # recorded; run exits non-zero at the end
+            msg = f"upload {path} -> {self.uri(rel)} failed: {e}"
+            print(f"[ravi] ERROR: {msg}", flush=True)
+            self.errors.append(msg)
+            return None
+
+    def latest_checkpoint(self, arm: str) -> tuple[int, str] | None:
+        if not self.enabled:
+            return None
+        best = None
+        paginator = self.client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=f"{self.prefix}/checkpoints/"):
+            for obj in page.get("Contents", []):
+                step = parse_ckpt_step(obj["Key"].rsplit("/", 1)[-1], arm)
+                if step is not None and (best is None or step > best[0]):
+                    best = (step, f"s3://{self.bucket}/{obj['Key']}")
+        return best
+
+    def download(self, uri: str, dest: Path) -> Path:
+        bucket, key = split_s3(uri)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self.client.download_file(bucket, key, str(dest))
+        return dest
+
+
+# --------------------------------------------------------------------------- checkpoints
+
+
+def ckpt_name(arm: str, step: int) -> str:
+    return f"{arm}_step{step:06d}.safetensors"
+
+
+def parse_ckpt_step(name: str, arm: str | None = None) -> int | None:
+    m = re.match(r"^(?P<arm>.+)_step(?P<step>\d+)\.safetensors$", name)
+    if not m or (arm is not None and m.group("arm") != str(arm)):
+        return None
+    return int(m.group("step"))
+
+
+def lightning_step(path: Path) -> int | None:
+    # ModelCheckpoint default filename "epoch={epoch}-step={step}.ckpt"
+    m = re.search(r"step=(\d+)", path.name)
+    return int(m.group(1)) if m else None
+
+
+def convert_ckpt(src: Path, dst: Path) -> None:
+    """Lightning .ckpt -> .safetensors with lora_config in the metadata (upstream helper)."""
+    from stable_audio_3.models.lora.utils import convert_lora_ckpt_to_safetensors, load_lora_checkpoint
+
+    _sd, lora_cfg = load_lora_checkpoint(str(src))
+    if not lora_cfg:
+        raise RuntimeError(f"{src} has no lora_config; not an upstream LoRA checkpoint")
+    tmp = dst.with_name(f".{dst.name}.partial")
+    convert_lora_ckpt_to_safetensors(str(src), str(tmp))
+    os.replace(tmp, dst)
+
+
+class Syncer:
+    """Polls the trainer's save_dir and demo dir, publishes new files."""
+
+    def __init__(self, cfg: dict, save_dir: Path, demo_dir: Path, step_offset: int, s3: S3Sink, meta: "RunMeta"):
+        self.cfg = cfg
+        self.save_dir = save_dir
+        self.demo_dir = demo_dir
+        self.offset = step_offset
+        self.s3 = s3
+        self.meta = meta
+        self.ckpt_dir = Path(cfg["checkpoint_dir"])
+        self.out_demo_dir = Path(cfg["output_data_dir"]) / "demos"
+        self._sizes: dict[Path, int] = {}
+        self._done: set[Path] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _stable(self, p: Path, final: bool) -> bool:
+        size = p.stat().st_size
+        prev = self._sizes.get(p)
+        self._sizes[p] = size
+        return final or (prev is not None and prev == size and size > 0)
+
+    def poll(self, final: bool = False) -> None:
+        with self._lock:
+            changed = False
+            for ckpt in sorted(self.save_dir.rglob("*.ckpt")):
+                if ckpt in self._done or not self._stable(ckpt, final):
+                    continue
+                local = lightning_step(ckpt)
+                if local is None:
+                    continue
+                step = self.offset + local
+                dst = self.ckpt_dir / ckpt_name(self.cfg["arm"], step)
+                try:
+                    convert_ckpt(ckpt, dst)
+                except Exception as e:
+                    if final:
+                        raise
+                    print(f"[ravi] checkpoint {ckpt} not ready ({e}); retrying", flush=True)
+                    continue
+                uri = self.s3.upload(dst, f"checkpoints/{dst.name}")
+                self.meta.add_checkpoint(step, dst, uri)
+                print(f"[ravi] checkpoint step {step}: {dst}" + (f" -> {uri}" if uri else ""), flush=True)
+                self._done.add(ckpt)
+                changed = True
+            for wav in sorted(self.demo_dir.glob("demo_*.wav")):
+                if wav in self._done or not self._stable(wav, final):
+                    continue
+                m = re.match(r"^demo_cfg_(.+)_(\d+)\.wav$", wav.name)
+                name = (
+                    f"demo_step{self.offset + int(m.group(2)):06d}_cfg{m.group(1)}.wav" if m else wav.name
+                )
+                self.out_demo_dir.mkdir(parents=True, exist_ok=True)
+                dst = self.out_demo_dir / name
+                shutil.copy2(wav, dst)
+                uri = self.s3.upload(dst, f"runs/{self.cfg['run_id']}/demos/{name}")
+                self.meta.data["demos"].append({"file": str(dst), "s3": uri})
+                self._done.add(wav)
+                changed = True
+            if changed or final:
+                self.meta.refresh_losses(self.save_dir, self.offset)
+                self.meta.write(self.s3)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.cfg["poll_seconds"]):
+            try:
+                self.poll()
+            except Exception:
+                traceback.print_exc()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=60)
+
+
+# --------------------------------------------------------------------------- run meta
+
+
+def read_loss_curve(save_dir: Path, offset: int) -> list[dict]:
+    """Rows of Lightning's CSVLogger metrics.csv (train_lora.py:217-219). Upstream's
+    StaggeredLogger writes averaged metrics every log_every steps with
+    step=global_step (stable_audio_3/training/utils.py:183-247)."""
+    rows = []
+    for f in sorted(save_dir.rglob("metrics.csv")):
+        with open(f, newline="") as fh:
+            for r in csv.DictReader(fh):
+                vals = {k: float(v) for k, v in r.items() if k.startswith("train/") and v not in ("", None)}
+                if vals and r.get("step") not in (None, ""):
+                    rows.append({"step": offset + int(float(r["step"])), **vals})
+    return rows
+
+
+LOSS_RE = re.compile(r"train/loss=([0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)")
+
+
+def losses_from_log(text: str) -> list[float]:
+    """Fallback: progress-bar values (no step numbers)."""
+    return [float(x) for x in LOSS_RE.findall(text)]
+
+
+class RunMeta:
+    def __init__(self, cfg: dict, path_list: list[Path]):
+        self.paths = path_list
+        public_cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
+        self.data: dict[str, Any] = {
+            "arm": cfg["arm"],
+            "run_id": cfg["run_id"],
+            "status": "starting",
+            "sa3_commit": sa3_commit(cfg["sa3_root"]),
+            "ravi_git_sha": os.environ.get("RAVI_GIT_SHA"),
+            "image": os.environ.get("RAVI_IMAGE_TAG"),
+            "config": public_cfg,
+            "config_sources": cfg.get("_sources"),
+            "on_sagemaker": cfg.get("_on_sagemaker"),
+            "start_time": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "end_time": None,
+            "wall_seconds": None,
+            "checkpoints": [],
+            "demos": [],
+            "loss_curve": [],
+        }
+        self._t0 = time.time()
+
+    def add_checkpoint(self, step: int, path: Path, uri: str | None) -> None:
+        self.data["checkpoints"].append({"step": step, "path": str(path), "s3": uri})
+
+    def refresh_losses(self, save_dir: Path, offset: int) -> None:
+        curve = read_loss_curve(save_dir, offset)
+        if curve:
+            prior = [r for r in self.data.get("loss_curve_prior", []) if r["step"] <= offset]
+            self.data["loss_curve"] = prior + curve
+            self.data["loss_curve_source"] = "metrics.csv"
+
+    def finish(self, status: str, exit_code: int | None) -> None:
+        self.data["status"] = status
+        self.data["exit_code"] = exit_code
+        self.data["end_time"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.data["wall_seconds"] = round(time.time() - self._t0, 1)
+
+    def write(self, s3: S3Sink | None = None) -> None:
+        text = json.dumps(self.data, indent=2, default=str)
+        for p in self.paths:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f".{p.name}.tmp")
+            tmp.write_text(text)
+            os.replace(tmp, p)
+        if s3 is not None and s3.enabled and self.paths:
+            s3.upload(self.paths[0], f"runs/{self.data['run_id']}/run_meta.json")
+
+
+# --------------------------------------------------------------------------- resume
+
+
+def find_resume(cfg: dict, s3: S3Sink, work_dir: Path) -> tuple[int, str | None, str | None]:
+    """Return (completed_steps, local checkpoint path, source description)."""
+    mode = cfg["resume"]
+    arm = cfg["arm"]
+    if mode in (None, False, "none", "false"):
+        return 0, None, None
+    if mode == "auto":
+        local = []
+        ckpt_dir = Path(cfg["checkpoint_dir"])
+        if ckpt_dir.is_dir():
+            for p in ckpt_dir.iterdir():
+                s = parse_ckpt_step(p.name, arm)
+                if s is not None:
+                    local.append((s, p))
+        if local:
+            step, path = max(local)
+            return step, str(path), f"local:{path}"
+        remote = s3.latest_checkpoint(arm)
+        if remote:
+            step, uri = remote
+            dest = s3.download(uri, Path(cfg["checkpoint_dir"]) / ckpt_name(arm, step))
+            return step, str(dest), uri
+        return 0, None, None
+    src = str(mode)
+    step = parse_ckpt_step(src.rsplit("/", 1)[-1])
+    if step is None and cfg["resume_step"] is None:
+        raise ValueError(f"cannot infer the step of {src}; set resume_step")
+    if step is None:
+        step = int(cfg["resume_step"])
+    if src.startswith("s3://"):
+        path = s3.download(src, work_dir / "resume" / src.rsplit("/", 1)[-1])
+    else:
+        path = Path(src)
+        if not path.is_file():
+            raise FileNotFoundError(src)
+    return step, str(path), src
+
+
+def check_resume_compat(path: str, cfg: dict) -> None:
+    """Refuse to warm-start from an adapter trained with a different LoRA layout."""
+    if not str(path).endswith(".safetensors"):
+        return
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt") as f:
+        meta = f.metadata() or {}
+    saved = json.loads(meta.get("lora_config", "{}"))
+    want = {
+        "rank": cfg["rank"],
+        "adapter_type": cfg["adapter_type"],
+        "exclude": exclude_patterns(cfg) or None,
+        "include": cfg["include"] or None,
+    }
+    diffs = {k: (saved.get(k), v) for k, v in want.items() if k in saved and saved.get(k) != v}
+    if diffs:
+        raise ValueError(f"resume checkpoint {path} has a different LoRA config (saved, wanted): {diffs}")
+
+
+# --------------------------------------------------------------------------- main
+
+
+def _write_failure(msg: str) -> None:
+    failure = Path("/opt/ml/output/failure")
+    try:
+        if failure.parent.is_dir():
+            failure.write_text(msg[-1000:])
+    except OSError:
+        pass
+
+
+def run(cfg: dict, dry_run: bool = False) -> int:
+    cfg = resolve(cfg)
+    work_dir = Path(cfg["work_dir"]) / str(cfg["run_id"])
+    out_dir = Path(cfg["output_data_dir"])
+    s3 = S3Sink(cfg["s3_out"], cfg["arm"], cfg["aws_region"]) if not dry_run else S3Sink(None, cfg["arm"], None)
+
+    data_summary = scan_dataset(cfg)
+    print(f"[ravi] data: {json.dumps(data_summary)}", flush=True)
+
+    offset, lora_ckpt, resume_src = (0, None, None) if dry_run else find_resume(cfg, s3, work_dir)
+    if lora_ckpt:
+        check_resume_compat(lora_ckpt, cfg)
+    if offset % cfg["checkpoint_every"]:
+        raise ValueError(f"resume step {offset} is not a multiple of checkpoint_every")
+    remaining = cfg["steps"] - offset
+    save_dir = work_dir / f"segment_from_{offset:06d}"
+    demo_dir = save_dir / "demos"
+    train_argv = build_train_lora_argv(cfg, save_dir, max(remaining, 0), cfg["seed"] + offset, lora_ckpt)
+    cmd = build_child_cmd(cfg, train_argv)
+
+    if dry_run:
+        print(json.dumps({"train_lora_argv": train_argv, "child_cmd": cmd}, indent=2))
+        return 0
+
+    for d in (save_dir, demo_dir, Path(cfg["checkpoint_dir"]), Path(cfg["model_dir"]), out_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    meta = RunMeta(cfg, [out_dir / "run_meta.json", Path(cfg["model_dir"]) / "run_meta.json"])
+    prev_meta = Path(cfg["checkpoint_dir"]) / f"{cfg['arm']}_run_meta.json"
+    if offset and prev_meta.is_file():
+        try:
+            meta.data["loss_curve_prior"] = json.loads(prev_meta.read_text()).get("loss_curve", [])
+        except (OSError, json.JSONDecodeError):
+            pass
+    meta.paths.append(prev_meta)
+    meta.data.update(
+        data=data_summary,
+        resume={"completed_steps": offset, "from": resume_src, "mode": "weights-only warm start"} if offset else None,
+        train_lora_argv=train_argv,
+        child_cmd=cmd,
+        effective_seed=cfg["seed"] + offset,
+        duration_conditioner_excluded=cfg["exclude_duration_conditioner"],
+        upstream_defaults_in_effect={
+            "cfg_dropout_prob": 0.1,
+            "inpaint_mask_type_probabilities": cfg["inpaint_mask_type_probabilities"] or [0.1, 0.8, 0.1],
+            "mask_padding_attention": True,
+            "silence_extension_scale_seconds": 4.0,
+            "mask_loss_weight": 1.0,
+            "random_crop_of_longer_clips": True,
+            "phase_flip_p": 0.5,
+            "optimizer": "AdamW(wd=0.01, betas=(0.9, 0.95)), constant LR",
+            "precision": "bf16-mixed",
+        },
+    )
+
+    try:
+        meta.data["env"] = check_environment(cfg)
+        print(f"[ravi] env: {json.dumps(meta.data['env'])}", flush=True)
+        if remaining < 0:
+            raise ValueError(f"checkpoint at step {offset} is past steps={cfg['steps']}; refusing to publish it as final")
+        if remaining == 0:
+            print(f"[ravi] already trained {offset} >= {cfg['steps']} steps; publishing final adapter only", flush=True)
+            final = Path(lora_ckpt)
+            exit_code = 0
+        else:
+            child_env = dict(os.environ)
+            ensure_hf_token(cfg, child_env)
+            ravi_root = str(Path(__file__).resolve().parents[2])
+            child_env["PYTHONPATH"] = os.pathsep.join(p for p in (ravi_root, child_env.get("PYTHONPATH")) if p)
+            child_env.setdefault("PYTHONUNBUFFERED", "1")
+            child_env.setdefault("TOKENIZERS_PARALLELISM", "false")
+            meta.data["status"] = "running"
+            meta.write(s3)
+            exit_code = _run_child(cmd, child_env, demo_dir, out_dir / "train.log", cfg, save_dir, offset, s3, meta)
+            if exit_code != 0:
+                raise RuntimeError(f"train_lora.py exited with code {exit_code}")
+            final = Path(cfg["checkpoint_dir"]) / ckpt_name(cfg["arm"], cfg["steps"])
+            if not final.is_file():
+                raise RuntimeError(f"training finished but {final} was not produced")
+        shutil.copy2(final, Path(cfg["model_dir"]) / "adapter.safetensors")
+        meta.data["final_adapter"] = {
+            "path": str(Path(cfg["model_dir"]) / "adapter.safetensors"),
+            "step": cfg["steps"],
+            "s3": s3.uri(f"checkpoints/{final.name}"),
+        }
+        for f in save_dir.rglob("metrics.csv"):
+            shutil.copy2(f, out_dir / f"metrics_from_{offset:06d}.csv")
+        if not meta.data["loss_curve"]:
+            log = out_dir / "train.log"
+            if log.is_file():
+                meta.data["loss_curve_progress_bar"] = losses_from_log(log.read_text(errors="replace"))
+        status = "completed" if not s3.errors else "completed_with_s3_errors"
+        meta.data["s3_errors"] = s3.errors
+        meta.finish(status, exit_code)
+        meta.write(s3)
+        if s3.enabled:
+            s3.upload(out_dir / "train.log", f"runs/{cfg['run_id']}/train.log")
+        return 0 if not s3.errors else 3
+    except BaseException as e:
+        meta.data["error"] = f"{type(e).__name__}: {e}"
+        meta.finish("failed", getattr(e, "code", None))
+        meta.write(s3)
+        _write_failure(meta.data["error"])
+        raise
+
+
+def _run_child(cmd, env, cwd, log_path, cfg, save_dir, offset, s3, meta) -> int:
+    print(f"[ravi] launching: {' '.join(cmd)}", flush=True)
+    syncer = Syncer(cfg, save_dir, cwd, offset, s3, meta)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def _forward(signum, _frame):
+        print(f"[ravi] received signal {signum}; stopping trainer", flush=True)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+
+    old = {s: signal.signal(s, _forward) for s in (signal.SIGTERM, signal.SIGINT)}
+    syncer.start()
+    try:
+        with open(log_path, "ab") as log:
+            fd = proc.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                log.write(chunk.replace(b"\r", b"\n"))
+        code = proc.wait()
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        syncer.stop()
+    syncer.poll(final=True)
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "train":  # SageMaker runs `<entrypoint> train`
+        argv = argv[1:]
+    p = argparse.ArgumentParser(prog="python -m ravi.train.sa3_lora", description=__doc__.split("\n\n")[0])
+    p.add_argument("--config", help="YAML/JSON run config")
+    p.add_argument("--hyperparameters", help=f"hyperparameters.json (default {SM_HP_PATH} if present)")
+    p.add_argument("--s3-out", help="s3://bucket/prefix for checkpoints, demos, run_meta")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config key")
+    p.add_argument("--dry-run", action="store_true", help="validate data and print the argv; no training")
+    args = p.parse_args(argv)
+    cfg = load_config(args.config, args.hyperparameters, args.set, args.s3_out)
+    try:
+        return run(cfg, dry_run=args.dry_run)
+    except Exception as e:
+        _write_failure(f"{type(e).__name__}: {e}")
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
