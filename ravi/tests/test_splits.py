@@ -1,8 +1,22 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from ravi.data.splits import GENRES, _apportion, check_splits, coarse_genre, eligible_mask, make_splits
+from ravi.data.splits import (
+    GENRES,
+    SEED,
+    _apportion,
+    check_links,
+    check_splits,
+    coarse_genre,
+    eligible_mask,
+    make_splits,
+)
+
+MANIFESTS = Path(__file__).resolve().parents[2] / "manifests"
 
 TAGS = ["Rock", "Electronic", "Folk", "Ambient", "Jazz", "Cinematic", "Pop", "No Audio"]
 
@@ -108,3 +122,64 @@ def test_apportion_respects_caps():
     q = _apportion(10, {"a": 0.5, "b": 0.5}, {"a": 2, "b": 100})
     assert q == {"a": 2, "b": 8}
     assert sum(_apportion(10, {"a": 1, "b": 1}, {"a": 3, "b": 3}).values()) == 6
+
+
+def test_check_links_catches_split_pair():
+    with pytest.raises(AssertionError, match="manual links span"):
+        check_links({"train": ["a"], "val": [], "test": ["b"]}, [["a", "b", 0.9, "x"]])
+    check_links({"train": ["a", "b"], "val": [], "test": []}, [["a", "b", 0.9, "x"]])
+
+
+# --- golden tests on the committed manifest ------------------------------------
+
+committed = pytest.mark.skipif(
+    not (MANIFESTS / "tracks.parquet").exists() or not (MANIFESTS / "splits.json").exists(),
+    reason="committed manifests not present",
+)
+
+
+@pytest.fixture(scope="module")
+def committed_manifest():
+    return pd.read_parquet(MANIFESTS / "tracks.parquet"), json.loads((MANIFESTS / "splits.json").read_text())
+
+
+@committed
+def test_committed_splits_reproduced_from_committed_manifest(committed_manifest):
+    df, splits = committed_manifest
+    assert splits["seed"] == SEED
+    assert make_splits(df, seed=SEED) == splits
+
+
+@committed
+def test_committed_splits_no_leakage(committed_manifest):
+    df, splits = committed_manifest
+    check_splits(df, splits)
+    links = json.loads((MANIFESTS / "manual_links.json").read_text())["pairs"]
+    assert links, "manual_links.json is empty"
+    check_links(splits, links)
+    fam = dict(zip(df.track_id, df.alt_family))
+    assert all(fam[a] == fam[b] for a, b, *_ in links)  # every link was unioned into one family
+    split_of = {t: k for k in ("train", "val", "test") for t in splits[k]}
+    stems = df[df.title_stem != ""].assign(split=df.track_id.map(split_of)).groupby("title_stem").split.nunique()
+    assert (stems == 1).all()
+
+
+@committed
+def test_committed_splits_stratified(committed_manifest):
+    """Per-split coarse-genre share within 10 points of the corpus share for
+    every class with at least 20 eligible tracks."""
+    df, splits = committed_manifest
+    split_of = {t: k for k in ("train", "val", "test") for t in splits[k]}
+    d = df.assign(
+        split=df.track_id.map(split_of),
+        genre=[coarse_genre(t, j) for t, j in zip(df.human_genre_tag, df.caption_is_junk)],
+        eligible=eligible_mask(df),
+    )
+    big = d[d.eligible].genre.value_counts()
+    big = big[big >= 20].index
+    assert len(big) >= 4
+    corpus = d.genre.value_counts(normalize=True)
+    for k in ("train", "val", "test"):
+        share = d[d.split == k].genre.value_counts(normalize=True).reindex(corpus.index, fill_value=0.0)
+        for g in big:
+            assert abs(share[g] - corpus[g]) <= 0.10, (k, g, share[g], corpus[g])

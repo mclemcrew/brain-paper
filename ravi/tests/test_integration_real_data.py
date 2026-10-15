@@ -43,3 +43,15 @@ def test_splits_on_real_data(manifest):
 
     s = make_splits(manifest)  # asserts invariants internally
     assert len(s["test"]) >= 100
+
+
+def test_manifest_matches_committed(manifest):
+    """The committed manifest (and thus splits.json) is what the code builds from the data."""
+    import pandas as pd
+
+    committed = pd.read_parquet(Path(__file__).resolve().parents[2] / "manifests" / "tracks.parquet")
+    cols = ["track_id", "copilot_id", "title_stem", "duration_s", "has_labels", "n_segments", "n_interior",
+            "caption_is_junk", "human_genre_tag", "alt_family", "alt_self_ref"]
+    pd.testing.assert_frame_equal(manifest[cols].reset_index(drop=True), committed[cols].reset_index(drop=True))
+    assert manifest.alt_self_ref.sum() == 2  # 0405, 0428
+    assert sorted(manifest.loc[manifest.alt_refs_missing.map(len) > 0, "copilot_id"]) == ["0218", "0443", "0902", "0903", "0904"]

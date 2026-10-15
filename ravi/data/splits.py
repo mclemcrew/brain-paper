@@ -9,7 +9,11 @@ Rules
 * A track is *eligible* for evaluation if it has human labels, at least
   ``MIN_SEGMENTS`` labelled segments, lasts at least ``MIN_DURATION_S`` and has
   at least one interior verse/bridge/chorus (a section with audio on both sides).
-* ``alt_family`` is atomic: all members land in the same split.
+* ``alt_family`` is atomic: all members land in the same split. Families
+  come from :func:`ravi.data.build_manifest.assign_families` ([ALT] refs,
+  duplicate ids, title stems, the [AKA] neighbour rule and the audio
+  near-duplicate pairs in ``manifests/manual_links.json``); :func:`check_links`
+  re-checks that no listed pair spans two splits.
 * Val and test families are drawn only from families whose members are *all*
   eligible. Everything not drawn goes to train.
 * Targets are fractions of *all* tracks (default 80/5/15). Each split's track
@@ -167,7 +171,11 @@ def make_splits(df: pd.DataFrame, seed: int = SEED, fractions: dict[str, float] 
     out["seed"] = seed
     out["criteria"] = {
         "fractions_of_all_tracks": fractions,
-        "unit": "alt_family (union-find over ID3 [ALT] refs and duplicate copilot ids)",
+        "unit": (
+            "alt_family (union-find over ID3 [ALT] refs, duplicate copilot ids, identical title stems, "
+            "[AKA] singletons with identical ID3 genre within +/-5 ids, and manifests/manual_links.json "
+            "audio near-duplicate pairs)"
+        ),
         "eligible": {
             "has_labels": True,
             "min_labeled_segments": MIN_SEGMENTS,
@@ -177,9 +185,52 @@ def make_splits(df: pd.DataFrame, seed: int = SEED, fractions: dict[str, float] 
         "val_test_families": "all members eligible",
         "stratify_by": "coarse genre from human_genre_tag",
         "genre_rules": [[b, p] for b, p in _GENRE_RULES] + [["pop/other", "<fallback>"], ["unknown", "junk or empty"]],
+        "notes": split_notes(df, out),
     }
     check_splits(df, out)
     return out
+
+
+def split_notes(df: pd.DataFrame, splits: dict) -> list[str]:
+    """Plain-language caveats about the realised split, computed from the data."""
+    split_of = {t: s for s in ("train", "val", "test") for t in splits[s]}
+    d = df.assign(
+        split=df["track_id"].map(split_of),
+        eligible=eligible_mask(df),
+        genre=[coarse_genre(t, j) for t, j in zip(df["human_genre_tag"], df["caption_is_junk"])],
+    )
+    fam_ok = d.groupby("alt_family")["eligible"].all()
+    pool = int(d["alt_family"].map(fam_ok).sum())
+    n_el = int(d["eligible"].sum())
+    n_vt = int(d["split"].isin(["val", "test"]).sum())
+    el_train = int((d["eligible"] & (d["split"] == "train")).sum())
+    notes = [
+        f"val+test ({n_vt} tracks) are drawn only from the {pool} tracks in all-eligible families, "
+        f"so they drain the labelled pool: of {n_el} eligible tracks, {el_train} remain in train "
+        f"(those in families with an ineligible member, or left after the quotas were met).",
+    ]
+    by_g = pd.crosstab(d["genre"], d["split"]).reindex(columns=["train", "val", "test"], fill_value=0)
+    for g, row in by_g.iterrows():
+        if row["val"] == 0 and row["test"] > 0:
+            notes.append(f"{g}: none in val; all {int(row['test'])} held-out {g} tracks are in test.")
+    m_test, m_all = d.loc[d["split"] == "test", "duration_s"].mean(), d["duration_s"].mean()
+    notes.append(
+        f"test mean duration {m_test:.1f} s vs corpus {m_all:.1f} s (val+test are eligible tracks only: "
+        f">= {MIN_DURATION_S:g} s with >= {MIN_SEGMENTS} labelled segments, which excludes stingers)."
+    )
+    notes.append(
+        "interior inpainting targets are verse, bridge AND chorus sections with audio on both sides "
+        "(ravi.structure.labels.INTERIOR_TARGETS); n_interior counts all three."
+    )
+    return notes
+
+
+def check_links(splits: dict, pairs: list[list]) -> None:
+    """Assert no ``[track_id_a, track_id_b, ...]`` pair has its tracks in two splits."""
+    split_of = {t: s for s in ("train", "val", "test") for t in splits[s]}
+    bad = [(p[0], p[1], split_of.get(p[0]), split_of.get(p[1])) for p in pairs
+           if p[0] in split_of and p[1] in split_of and split_of[p[0]] != split_of[p[1]]]
+    assert not bad, f"manual links span splits: {bad}"
 
 
 def check_splits(df: pd.DataFrame, splits: dict) -> None:
@@ -220,9 +271,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--manifest", type=Path, default=Path("manifests/tracks.parquet"))
     ap.add_argument("--out", type=Path, default=Path("manifests/splits.json"))
     ap.add_argument("--seed", type=int, default=SEED)
+    ap.add_argument("--manual-links", type=Path, default=Path("manifests/manual_links.json"))
     args = ap.parse_args(argv)
     df = pd.read_parquet(args.manifest)
     splits = make_splits(df, seed=args.seed)
+    if args.manual_links.exists():
+        check_links(splits, json.loads(args.manual_links.read_text())["pairs"])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(splits, indent=2) + "\n")
     print(report(df, splits))
