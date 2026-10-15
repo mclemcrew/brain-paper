@@ -14,7 +14,7 @@ SageMaker Training Job. See [SMOKE.md](SMOKE.md) for the first run on EC2.
 | pytorch_lightning | 2.5.5 | SA3 `lora` extra |
 | flash-attn | 2.6.3 (`+cu126torch2.7-cp310` prebuilt wheel) | URL taken from SA3 README, "Flash Attention" |
 | uv | 0.9.5 | |
-| boto3 / pyyaml | 1.40.50 / 6.0.2 | wrapper only; installed under SA3's lock as constraints |
+| boto3 / pyyaml | 1.40.50 / 6.0.3 | boto3 is wrapper-only; pyyaml comes from SA3's `uv.lock` (installed unpinned under the exported lock as constraints) |
 
 `pytorch/pytorch:2.7.1-cuda12.6-cudnn9-devel` was not used: it ships Python 3.11, which
 does not match SA3's `.python-version`.

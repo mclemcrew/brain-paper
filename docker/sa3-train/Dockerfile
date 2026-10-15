@@ -77,9 +77,11 @@ RUN if [ -n "${FLASH_ATTN_WHEEL}" ]; then \
     fi \
  && rm -rf /tmp/uv-cache
 
-# --- Wrapper deps, constrained so nothing in the SA3 lock moves.
+# --- Wrapper deps, constrained so nothing in the SA3 lock moves. pyyaml is unpinned here on
+#     purpose: it is already in SA3's lock (6.0.3, via huggingface-hub / lightning), so the
+#     constraints file decides its version; pinning another version makes the solve fail.
 RUN uv pip install --python /opt/sa3/.venv/bin/python -c /opt/sa3/constraints.txt \
-        "boto3==1.40.50" "pyyaml==6.0.2" \
+        "boto3==1.40.50" pyyaml \
  && rm -rf /tmp/uv-cache
 
 ENV PATH=/opt/sa3/.venv/bin:${PATH} \
