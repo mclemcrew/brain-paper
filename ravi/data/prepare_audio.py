@@ -12,7 +12,7 @@ For every manifest row and every target sample rate:
    ``aresample`` (swr, long filter; ``--resampler soxr`` if your ffmpeg has it)
    and pipe float32 PCM to Python.
 2. Integrated loudness (ITU-R BS.1770-4, pyloudnorm) is measured and a single
-   gain brings it to ``--target-lufs`` (default -14 LUFS).
+   gain brings it to ``--target-lufs`` (default -16 LUFS; the masters are ~-11 LUFS with peaks over 0 dBTP, so -14 is unreachable with gain alone for ~23% of tracks).
 3. True peak is estimated by 4x polyphase oversampling; if it exceeds
    ``--ceiling-dbtp`` (default -1 dBTP) the gain is reduced until it does not
    (simple gain reduction, no limiter), so such tracks end up quieter than the
@@ -148,7 +148,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--sr", type=int, action="append", choices=[44100, 48000],
                     help="target sample rate(s); default both 44100 (SA3) and 48000 (ACE-Step)")
     ap.add_argument("--subtype", default="FLOAT", choices=["FLOAT", "PCM_24"])
-    ap.add_argument("--target-lufs", type=float, default=-14.0)
+    ap.add_argument("--target-lufs", type=float, default=-16.0)
     ap.add_argument("--ceiling-dbtp", type=float, default=-1.0)
     ap.add_argument("--resampler", default="swr", choices=["swr", "soxr"])
     ap.add_argument("--audio-root", type=Path, default=None,

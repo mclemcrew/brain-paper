@@ -15,6 +15,7 @@ dependencies = [
     "soundfile>=0.12",
     "pyloudnorm>=0.1.1",
     "tqdm>=4.66",
+    "mir_eval>=0.8",
     "scipy>=1.11",  # polyphase oversampling for true-peak estimation
     "pytest>=8",
 ]
