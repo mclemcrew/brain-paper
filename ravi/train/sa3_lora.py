@@ -123,7 +123,8 @@ DEFAULTS: dict[str, Any] = {
     "aws_region": None,
     "require_cuda": True,
     "require_flash_attn": True,
-    "long_clip_policy": "warn",  # warn | error  (longer clips are random-cropped upstream)
+    "smoke": False,  # smoke/debug run: relaxes long_clip_policy's default to warn
+    "long_clip_policy": None,  # error | warn ; default error (warn when smoke: true)
     "sample_rate": 44100,  # preflight only; the trainer reads it from the model config
     "downsampling_ratio": 4096,  # preflight only (docs/workflows/autoencoder.md:19)
     "sa3_root": None,  # SA3_ROOT env or /opt/sa3
@@ -252,6 +253,9 @@ def resolve(cfg: dict) -> dict:
     cfg["caption_aug"] = aug.to_dict()
     if aug.enabled and cfg["num_workers"] < 1:
         raise ValueError("caption augmentation only runs in DataLoader workers; set num_workers >= 1")
+    cfg["smoke"] = bool(cfg["smoke"])
+    if cfg["long_clip_policy"] is None:
+        cfg["long_clip_policy"] = "warn" if cfg["smoke"] else "error"
     if cfg["long_clip_policy"] not in ("warn", "error"):
         raise ValueError("long_clip_policy must be warn or error")
     if cfg["include"] is not None and isinstance(cfg["include"], str):
@@ -453,8 +457,12 @@ def scan_dataset(cfg: dict) -> dict:
         )
     if n_long:
         msg = (
-            f"{n_long} clips are longer than the {sample_size / sr:.3f}s window: upstream random-crops them "
-            "and conditions seconds_total on the FULL file length (data/utils.py:42-52)"
+            f"{n_long} clips are longer than the {sample_size / sr:.3f}s window (max {secs[-1]:.2f}s). Upstream "
+            "random-crops them but sets seconds_total to the FULL file length (data/utils.py:42-52), so the "
+            "duration conditioner sees a wrong length, and because use_effective_length_for_schedule=True "
+            "(train_lora.py:180) the noise-schedule shift is computed from that seconds_total, i.e. for a "
+            "longer sequence than the crop actually trained (training/diffusion.py:311-319). Crop the clips "
+            "to the window, or set long_clip_policy=warn (default for smoke: true)"
         )
         if cfg["long_clip_policy"] == "error":
             raise ValueError(msg)

@@ -306,3 +306,28 @@ def test_run_publish_does_not_launch_child(tmp_path, monkeypatch):
     code, seen = _run_with_fake_child(tmp_path, monkeypatch, cfg)
     assert code == 0 and seen == {}
     assert (tmp_path / "model" / "adapter.safetensors").read_bytes() == final.read_bytes()
+
+
+# --------------------------------------------------------------------------- long clips (M4)
+
+
+def test_long_clips_error_by_default_with_reason(tmp_path):
+    write_dataset(tmp_path / "data", seconds=3.0)
+    cfg = resolved(tmp_path, duration=2.0)
+    assert cfg["long_clip_policy"] == "error"
+    with pytest.raises(ValueError) as e:
+        s.scan_dataset(cfg)
+    assert "seconds_total" in str(e.value) and "noise-schedule shift" in str(e.value)
+    assert "diffusion.py:311-319" in str(e.value)
+
+
+def test_long_clips_warn_in_smoke_mode(tmp_path, capsys):
+    write_dataset(tmp_path / "data", seconds=3.0)
+    cfg = resolved(tmp_path, duration=2.0, smoke=True)
+    assert cfg["long_clip_policy"] == "warn"
+    assert s.scan_dataset(cfg)["n_longer_than_window"] == 4
+    assert "WARNING" in capsys.readouterr().out
+    # explicit setting wins over the smoke default
+    assert resolved(tmp_path, smoke=True, long_clip_policy="error")["long_clip_policy"] == "error"
+    with pytest.raises(ValueError):
+        resolved(tmp_path, long_clip_policy="crop")
