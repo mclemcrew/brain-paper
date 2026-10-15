@@ -42,3 +42,57 @@ Paired per-track comparisons vs base, n = 20 regions:
 
 No metric moves against the LoRA; anchors separate as designed. GO stands. CLAP FAD∞ is NaN for
 tier 0 by design (420 windows < the 500-row floor) — distance metrics are a tier-1 question.
+
+## 2026-10-15 — Tier 1 results (157 test regions × 2 seeds, 103 tracks paired; 109 test prompts). `eval/tier1/`
+
+### Text-to-music (PCA-64 FAD∞ and KAD to the 580-track training corpus; matched n = 109 clips; real-audio floor = held-out originals)
+
+| condition | FAD∞ (CLAP) | KAD (CLAP) | CLAP text score | gen loudness |
+|---|---|---|---|---|
+| test originals (floor) | 0.055 | 0.80 | 0.283 | — |
+| base | 0.165 | 4.45 | 0.346 | −17.2 LUFS |
+| B6k (human caption) | **0.140** | **3.96** | 0.312 | −14.3 |
+| E6k, no sections in prompt | **0.135** | **3.88** | 0.304 | −14.5 |
+| E6k, sections in prompt | 0.151 | 4.51 | 0.308 | −14.4 |
+| A6k (trigger only) | 0.402 | 17.0 | 0.141 | −14.2 |
+
+Reading: B and E adapters move generations toward the corpus (FAD∞ −15%, KAD −12%) at a small cost in
+text adherence (0.346 → 0.31). The trigger-only adapter A is far *worse* than base on both distance
+metrics and ignores the prompt (CLAP text 0.14): with no words to anchor on, the adapter over-fits a
+narrow style. Adapters also learned the corpus loudness (−14 LUFS vs base −17). No memorisation
+flags above the null (max cosine to any train clip ≤ 0.955; null p99 = 0.982).
+
+### Section regeneration, paired per track vs base (Wilcoxon, n = 103)
+
+| condition | CLAP region sim Δ | MERT (centred) Δ | |seam| Δ | beat-grid Δ | key agree Δ (n=71) |
+|---|---|---|---|---|---|
+| A6k | +0.015 (p .03) | +0.024 (p .08) | −0.002 (ns) | −0.010 (ns) | −0.03 (ns) |
+| B6k | +0.011 (ns) | +0.009 (ns) | −0.003 (p .08) | −0.017 (p .06) | −0.08 (p .06) |
+| E6k | +0.011 (ns) | −0.001 (ns) | −0.001 (ns) | −0.021 (ns) | −0.08 (p .05) |
+| E6k no sections | +0.014 (p .04) | +0.019 (ns) | −0.002 (p .09) | −0.007 (ns) | −0.06 (ns) |
+| upper anchor | +0.239 | +0.581 | −0.055 | +0.272 | — |
+| lower anchor | −0.225 | −0.350 | +0.096 | −0.163 | −0.58 |
+
+Reading: every adapter is at least as good as base at filling a section; effects are tiny next to
+the anchor spread (CLAP ±0.24), so coherence is dominated by the base model's two-sided context
+conditioning, not the adapter. **Section regeneration survives fine-tuning (RQ1a: yes).**
+
+### Does telling the model about structure help? (2×2: adapter {B, E} × prompt {without, with `sections:` list})
+
+| comparison | CLAP region sim | MERT centred |
+|---|---|---|
+| prompt-time: base+sections vs base | −0.005 (p .19) | **−0.013 (p .03)** |
+| prompt-time: B6k+sections vs B6k | **−0.004 (p .01)** | **−0.008 (p .02)** |
+| prompt-time: E6k with vs without sections | −0.003 (p .06) | **−0.020 (p .002)** |
+| training-time: E6k(no sec) vs B6k | +0.003 (p .16) | +0.009 (p .23) |
+| training-time: E6k(with sec) vs B6k | −0.000 (p .71) | −0.010 (p .05) |
+
+Reading (**RQ1b: no**): adding a section list to the prompt at inference time makes the regenerated
+section consistently *less* similar to the original, for base and for every adapter. Training on
+section lists (arm E) is neutral relative to arm B when both are prompted the same way. Structure
+text is not a useful control signal for this model at this data scale; structure *analysis* (to find
+the section to regenerate) is where structure earns its place.
+
+Caveats: 2 seeds averaged per region; effect sizes small; key agreement gated to 71 tracks; the
+E6k-with-sections training/prompt pairing matches its training captions, so the prompt-time penalty is
+not a train/test mismatch artefact. Listening test still to run.
