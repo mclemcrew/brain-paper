@@ -26,8 +26,8 @@ def test_counts(manifest):
     print(f"rows={len(df)} has_labels={int(df.has_labels.sum())} junk={int(df.caption_is_junk.sum())} "
           f"families={df.alt_family.nunique()}")
     assert len(df) == 725
-    assert abs(int(df.has_labels.sum()) - 673) <= 2
-    assert abs(int(df.caption_is_junk.sum()) - 53) <= 2
+    assert int(df.has_labels.sum()) == 673
+    assert int(df.caption_is_junk.sum()) == 53
     assert df.track_id.is_unique
     assert (df.sample_rate == 48000).all()
 

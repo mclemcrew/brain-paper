@@ -38,7 +38,11 @@ _LICENSE_RE = re.compile(r"\b(NXLIC|XLIC|NS)\b")
 _DATE_RE = re.compile(r"\b\d{1,2}-\d{1,2}(?:-\d{2,4})?\b")
 _MARKER_RE = re.compile(r"\[\s*(ALT|AKA)\s*[\]\}]", re.IGNORECASE)
 _ID_RE = re.compile(r"\b\d{4}\b")
-JUNK_RE = re.compile(r"no ?audio|^na$|not working|label not found|no audio clip", re.IGNORECASE)
+#: Placeholder captions/tags left where the annotator had no audio. Word
+#: boundaries matter: a bare ``no ?audio`` matched "piano audio".
+JUNK_RE = re.compile(
+    r"\bno\s*audio\b|^\W*n/?a\W*$|not working|label not found|no audio clip", re.IGNORECASE
+)
 
 
 def is_ignored_name(name: str) -> bool:

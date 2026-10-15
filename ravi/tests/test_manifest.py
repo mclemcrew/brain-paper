@@ -90,6 +90,12 @@ def test_families_deterministic_under_permutation():
         ("A bright pop track", "Pop", False),
         ("Nadia's waltz on a national stage", "Folk", False),
         ("Dreamy synths", "", False),
+        ("A calm piano audio with strings", "Classical", False),  # "piano audio" is not "no audio"
+        ("Mono audio, lo-fi", "Lo-fi", False),
+        ("No audio found.", "NA", True),
+        ("Something", "N/A", True),
+        ("Something", " n/a. ", True),
+        ("Banana split", "Nashville", False),
     ],
 )
 def test_junk_caption(caption, tag, junk):
