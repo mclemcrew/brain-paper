@@ -13,3 +13,4 @@ prepared/
 *.wav
 !listening-test/**/*.wav
 manifests/prepared_audio.parquet
+manifests/chroma_cache.npz

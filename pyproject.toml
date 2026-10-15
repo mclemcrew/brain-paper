@@ -16,6 +16,7 @@ dependencies = [
     "pyloudnorm>=0.1.1",
     "tqdm>=4.66",
     "mir_eval>=0.8",
+    "librosa>=0.10",  # chroma features for near-duplicate detection (ravi.data.audio_similarity)
     "scipy>=1.11",  # polyphase oversampling for true-peak estimation
     "pytest>=8",
 ]
