@@ -21,7 +21,7 @@ warmup_steps: 10                 # the full-run default (100) would be the whole
 scheduler: cosine
 log_every: 5                     # one loss line every 5 optimizer steps = every epoch
 seed: 42
-num_workers: 3                   # g6e.xlarge has 4 vCPUs; the preprocessed tensors are small
+num_workers: 3                   # 4 vCPUs on a g6e.xlarge, 8 on a g5.2xlarge; the tensors are small
 precision: bf16
 require_flash_attn: true
 resume: none                     # SMOKE.md section 8 reruns with --set resume=auto

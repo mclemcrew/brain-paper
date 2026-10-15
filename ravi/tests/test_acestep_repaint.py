@@ -23,8 +23,10 @@ class FakeEngine:
     ``leak`` adds a change outside the touched span (a broken splice); ``lora_gain`` makes
     the LoRA scale change the repainted content."""
 
-    def __init__(self, cf_s: float = 0.025, leak: bool = False, short: int = 0) -> None:
+    def __init__(self, cf_s: float = 0.025, leak: bool = False, short: int = 0,
+                 unseeded: bool = False, scale0_leaks: bool = False) -> None:
         self.cf_s, self.leak, self.short = cf_s, leak, short
+        self.unseeded, self.scale0_leaks = unseeded, scale0_leaks
         self.scale: float | None = None
         self.calls: list[dict] = []
 
@@ -40,7 +42,9 @@ class FakeEngine:
         src, sr = sf.read(src_path, dtype="float32", always_2d=True)
         assert sr == SR and src.shape[1] == 2
         n = len(src) - self.short
-        rng = np.random.default_rng(seed + int(1000 * (self.scale or 0)))
+        key = seed + int(1000 * (self.scale or 0)) + (len(self.calls) if self.unseeded else 0)
+        key += 7 if self.scale0_leaks and self.scale == 0.0 else 0
+        rng = np.random.default_rng(key)
         pred = (src[:n] + 0.01 * rng.standard_normal(src[:n].shape)).astype(np.float32)  # VAE error everywhere
         s0, s1, cf = int(start * SR), int(end * SR), int(self.cf_s * SR)
         pred[s0:s1] = 0.3 * rng.standard_normal((s1 - s0, 2))
@@ -99,16 +103,18 @@ def test_check_passes_with_upstream_splice(tmp_path):
     assert rc == 0
     meta = json.loads((tmp_path / "out" / "repaint_check.json").read_text())
     assert meta["outside_ok"] is True
-    assert [x["condition"] for x in meta["rows"]] == ["nolora", "strength0", "strength0.5", "strength1"]
-    assert [c["scale"] for c in eng.calls] == [None, 0.0, 0.5, 1.0]
+    assert [x["condition"] for x in meta["rows"]] == ["nolora", "nolora_repeat", "strength0", "strength0.5",
+                                                      "strength1"]
+    assert [c["scale"] for c in eng.calls] == [None, None, 0.0, 0.5, 1.0]
+    assert (meta["ok"], meta["repeat_ok"], meta["scale0_ok"]) == (True, True, True)
     # first eligible interior section (verse, index 1), [8, 20] padded by 1 s on both sides
     assert meta["section"]["index"] == 1 and meta["section"]["mask_s"] == [7.0, 21.0]
     assert eng.calls[0]["lyrics"] == "[intro]\n[verse]\n[chorus]\n[outro]"
     assert (eng.calls[0]["steps"], eng.calls[0]["shift"], eng.calls[0]["guidance"]) == (8, 3.0, 1.0)
     assert all(x["outside_max_abs"] <= r.OUTSIDE_TOL for x in meta["rows"])
     assert all(x["inside_rms_diff"] > 0.1 for x in meta["rows"])
-    assert meta["rows"][0]["inside_max_abs_vs_nolora"] == 0.0
-    assert meta["rows"][2]["inside_max_abs_vs_nolora"] > 0
+    assert [x["inside_max_abs_vs_nolora"] == 0.0 for x in meta["rows"]] == [True, True, True, False, False]
+    assert meta["rows"][4]["inside_rel_rms_vs_nolora"] > 0.5
     for name in ("source_48k", "nolora", "strength0.5"):
         info = sf.info(str(tmp_path / "out" / f"{name}.wav"))
         assert info.samplerate == SR and info.channels == 2
@@ -120,7 +126,7 @@ def test_check_fails_when_outside_changes(tmp_path):
                  "--out", str(tmp_path / "out")], engine=FakeEngine(leak=True))
     assert rc == 1
     meta = json.loads((tmp_path / "out" / "repaint_check.json").read_text())
-    assert meta["outside_ok"] is False and len(meta["rows"]) == 1
+    assert meta["outside_ok"] is False and len(meta["rows"]) == 2
     assert meta["lyrics"] == "[Instrumental]"
 
 
@@ -154,3 +160,22 @@ def test_upstream_generation_params_fields():
     assert used <= fields, used - fields
     consts = (Path(root) / "acestep" / "constants.py").read_text()
     assert '"repaint": "Repaint the mask area based on the given conditions:"' in consts
+
+
+def test_check_fails_when_same_seed_is_not_reproducible(tmp_path):
+    wav, js = write_track(tmp_path)
+    rc = r.main(["--audio", str(wav), "--segments", str(js), "--caption", "rvkr, x",
+                 "--out", str(tmp_path / "out")], engine=FakeEngine(unseeded=True))
+    meta = json.loads((tmp_path / "out" / "repaint_check.json").read_text())
+    assert rc == 1 and meta["outside_ok"] is True and meta["repeat_ok"] is False and meta["scale0_ok"] is None
+
+
+def test_check_fails_when_scale0_differs_from_nolora(tmp_path):
+    wav, js = write_track(tmp_path)
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_model.safetensors").write_bytes(b"x")
+    rc = r.main(["--audio", str(wav), "--segments", str(js), "--caption", "rvkr, x", "--adapter", str(adapter),
+                 "--lora-strength", "0", "1", "--out", str(tmp_path / "out")], engine=FakeEngine(scale0_leaks=True))
+    meta = json.loads((tmp_path / "out" / "repaint_check.json").read_text())
+    assert rc == 1 and meta["repeat_ok"] is True and meta["scale0_ok"] is False

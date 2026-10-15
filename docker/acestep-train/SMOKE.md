@@ -1,6 +1,9 @@
 # ACE-Step 1.5 LoRA smoke test on the EC2 GPU box (Phase 2.4)
 
-The goal is to show, on a g6e.xlarge (1x L40S 48 GB, 4 vCPU), five things:
+The goal is to show, on the GPU box, five things. The box is a g5.2xlarge (1x A10G 24 GB,
+compute capability 8.6, 8 vCPU) since 2026-10-15; it was a g6e.xlarge (1x L40S 48 GB, 8.9,
+4 vCPU). The smoke run peaks at 5 GiB of VRAM, so either works, but only one GPU job at a time
+fits on the A10G:
 
 * the image builds and flash-attn really runs;
 * ACE-Step's `training_v2` preprocesses and trains 100 LoRA steps on 20 arm E clips without
@@ -97,7 +100,8 @@ print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0), "flash
 EOF
 ```
 
-Expected: `NVIDIA L40S (8, 9) flash-attn 2.8.3 max|diff| <about 1e-2>`. An `undefined symbol`
+Expected: `NVIDIA A10G (8, 6) flash-attn 2.8.3 max|diff| <about 1e-2>` (2026-10-15: 0.00195),
+or `NVIDIA L40S (8, 9) ...` on a g6e. An `undefined symbol`
 error means the prebuilt wheel does not match torch 2.10. Without flash-attn the wrapper refuses
 to train (`require_flash_attn: true`). `--set require_flash_attn=false` accepts sdpa, and the
 choice is recorded in `run_meta.json`.
@@ -166,7 +170,7 @@ to the wrapper, which stops the trainer (SIGKILL after 30 s) and writes `run_met
 
 | Line | Source |
 |---|---|
-| `[ravi] env: {"python": "3.11...", "torch": "2.10.0+cu128", ..., "gpu": "NVIDIA L40S", "gpu_capability": [8, 9], "flash-attn": "2.8.3...", "flash_attn_import": "ok", "acestep_import": "ok"}` | wrapper preflight |
+| `[ravi] env: {"python": "3.11...", "torch": "2.10.0+cu128", ..., "gpu": "NVIDIA A10G", "gpu_capability": [8, 6], "flash-attn": "2.8.3...", "flash_attn_import": "ok", "acestep_import": "ok"}` | wrapper preflight |
 | `[ravi] upstream scan: ✅ Found 20 audio files in /data/train` | `dataset_builder_modules/scan.py:116`; the wrapper then compares the samples with the files |
 | `[ravi] launching (cwd /opt/ml/ravi_work): ... --preprocess ...` | wrapper |
 | `[OK] Model loaded with attn_implementation=flash_attention_2` (preprocess.log) | `training_v2/model_loader.py:165` |
@@ -238,9 +242,10 @@ A run passes when:
 ## 7. Repaint check (`ravi.eval.acestep_repaint`)
 
 This step loads the adapter in ACE-Step inference and repaints one interior section of a
-full-length val track. It repaints without the adapter, then at LoRA scale 0, 0.5 and 1.0, all
-on the turbo schedule we serve (8 steps, shift 3.0, guidance 1.0). Each output is checked
-against the source outside the region the waveform splice may touch.
+full-length val track. It repaints twice without the adapter (`nolora`, `nolora_repeat`), then
+at LoRA scale 0, 0.5 and 1.0, all with the same seed on the turbo schedule we serve (8 steps,
+shift 3.0, guidance 1.0). Each output is checked against the source outside the region the
+waveform splice may touch. The repeat and scale 0 must reproduce `nolora` exactly.
 
 Repainting needs a full-length val track with its human labels in the common structure schema.
 The arm's `val/` clips are windowed, so they will not do. On the Mac, pick the first val track
@@ -312,15 +317,27 @@ What the tool does (module docstring for the upstream line references):
   lyrics=<one [label] per segment>, inference_steps=8, shift=3.0, guidance_scale=1.0, seed=1,
   thinking=False, enable_normalization=False), GenerationConfig(batch_size=1,
   use_random_seed=False, seeds=[1]))`. The LM is not loaded, since repaint skips it.
-* It uses `load_lora("/adapter")`, then `set_use_lora(False)` for `nolora`, and
-  `set_use_lora(True)` + `set_lora_scale(s)` for each strength.
+* It uses `load_lora("/adapter")`, then `set_use_lora(False)` for `nolora` and `nolora_repeat`,
+  and `set_use_lora(True)` + `set_lora_scale(s)` for each strength. A scale message that reports
+  skipped targets is an error. `unload_lora()` is not used as the no-LoRA control: at
+  `ca1e85fe` it restores the decoder with mismatched keys ("Missing keys when restoring
+  decoder") and the adapter stays active (its output differed from the base model as much as
+  scale 1 did).
+* It calls `torch.manual_seed(seed)` before every generation. The seed passed to
+  `generate_music` only fixes the initial noise; each call also VAE-encodes the source with
+  `latent_dist.sample()` (`core/generation/handler/vae_encode.py:65`), which draws from the
+  unseeded global RNG. Without the global seed, two same-seed no-LoRA runs differed by up to
+  0.34-0.42 inside the mask (10 % of the source RMS), which is what made scale 0 look different
+  from no-LoRA in the first smoke run. With it, repeats are bit-identical.
 * The splice may only touch `[start - 25 ms, end + 25 ms)`, because balanced at 0.5 resolves to
   a 25 ms waveform crossfade. Outside that span the output must equal the source within 1e-6.
 
 Expected console lines: `✅ LoRA 'default' loaded from /adapter` (or the adapter name upstream
 picks), one `[ravi] repaint <condition>: {...}` per condition and a final JSON summary. The tool
-exits 1 if any condition changes the outside. Expected files in `~/ravi/acestep/smoke/repaint/`:
-`source_48k.wav`, `nolora.wav`, `strength0.wav`, `strength0.5.wav`, `strength1.wav` and
+exits 1 if any condition changes the outside, if `nolora_repeat` differs from `nolora`, or if
+`strength0` differs from `nolora`. Expected files in `~/ravi/acestep/smoke/repaint/`:
+`source_48k.wav`, `nolora.wav`, `nolora_repeat.wav`, `strength0.wav`, `strength0.5.wav`,
+`strength1.wav` and
 `repaint_check.json`. The JSON records the section, the mask, the touched span, the crossfade,
 the caption and lyrics, the adapter's sha256 and the ACE-Step commit.
 
@@ -328,22 +345,26 @@ the caption and lyrics, the adapter's sha256 and the ACE-Step commit.
 python3 - <<'EOF'
 import json
 m = json.load(open("/home/ubuntu/ravi/acestep/smoke/repaint/repaint_check.json"))
-print(m["track_id"], m["section"], "touched", m["touched_span"], "cf", m["wav_crossfade_s"], "outside_ok", m["outside_ok"])
+print(m["track_id"], m["section"], "touched", m["touched_span"], "cf", m["wav_crossfade_s"])
+print("ok", m["ok"], "outside_ok", m["outside_ok"], "repeat_ok", m["repeat_ok"], "scale0_ok", m["scale0_ok"])
 for r in m["rows"]:
     print(f'{r["condition"]:12s} outside max {r["outside_max_abs"]:.2e}  inside rms diff vs source {r["inside_rms_diff"]:.4f}'
-          f'  inside max vs nolora {r["inside_max_abs_vs_nolora"]:.3g}  inside rms {r["inside_rms"]:.4f}'
+          f'  vs nolora max {r["inside_max_abs_vs_nolora"]:.3g} rel rms {r["inside_rel_rms_vs_nolora"]:.3f}'
+          f'  inside rms {r["inside_rms"]:.4f}'
           f' (source {r["source_inside_rms"]:.4f})  n_out {r["n_out"]} n_src {r["n_src"]}')
 EOF
 ```
 
 A run passes when:
 
-- `outside_ok` is `true` and every `outside_max_abs` is at most 1e-6.
+- `ok` is `true`: `outside_ok`, `repeat_ok` and `scale0_ok` all hold.
+- Every `outside_max_abs` is at most 1e-6.
 - Inside the mask every condition differs from the source (`inside_rms_diff` well above 0), and
   `inside_rms` is on the order of the source's: not silence, not clipping noise.
-- `strength0` matches `nolora` inside the mask. At scale 0 the PEFT delta is zero, so the
-  difference is 0, or small float noise if the kernels are not deterministic. `strength0.5` and
-  `strength1` differ from `nolora`.
+- `nolora_repeat` and `strength0` match `nolora` inside the mask (max diff 0). At scale 0 the
+  PEFT delta is exactly zero (`scaling[adapter] = base * 0`), and the global seed makes the
+  rest of the pipeline repeat. `strength0.5` and `strength1` differ from `nolora`, with
+  `inside_rel_rms_vs_nolora` growing with the scale.
 - `n_out` is within a latent frame (1920 samples) of `n_src`.
 - You have listened to the mask and its seams in `nolora.wav` and `strength1.wav`.
 
@@ -356,6 +377,11 @@ Resume is off by default outside SageMaker (`resume: none`). To exercise it, sta
 command again with fresh `checkpoints`, `model` and `output` dirs (the `work` dir can stay; the
 tensors are reused, and every run gets a new `run_id`). Stop it after the epoch-10 checkpoint
 line, then rerun it with `--set resume=auto`:
+
+The containers run as root, so the files they write are root-owned: clear old run dirs with
+`sudo rm -rf`. A leftover `..._final` from an earlier run makes `resume=auto` refuse to train.
+Start `docker stop` only after `docker ps` shows the container; stopping a container that does
+not exist yet fails, and the run then trains to the end.
 
 ```bash
 docker stop -t 60 <container>      # after "[ravi] checkpoint epoch 10 (step 50): ..."
@@ -380,6 +406,19 @@ Two guards to check while you are at it:
   without training.
 - `--set resume=auto --set seed=43` does not pick up the seed-42 checkpoints. It is a new
   identity (`E_smoke_s43_h<hash6>`) and trains from epoch 0.
+
+## Reference run (2026-10-15, g5.2xlarge, A10G)
+
+| Step | Result |
+|---|---|
+| Build | exit 0 in 869 s (uv sync 253 s, export 485 s), image 20.9 GB |
+| Weights | 258 s, 9.4 GB, `verified_revision: true` |
+| Kernel check | `NVIDIA A10G (8, 6) flash-attn 2.8.3 max\|diff\| 0.00195` |
+| 100-step run | exit 0 in 241 s; `flash_attention_2` for preprocessing and training; 6.7-7.9 s per epoch; peak VRAM 5.0 GiB |
+| Loss per epoch | 1.924, 1.555, 1.351, 1.291, 1.212, 1.190, 1.120, 1.068, 1.068, 1.073, 1.046, 1.002, 1.006, 1.021, 1.017, 0.996, 1.002, 0.981, 1.029, 0.986 |
+| Repaint (`0026_copilot.mp3 Tonight NS`, verse [3.73, 26.96] s) | 64 s; outside max diff 0.0 for every row; vs `nolora` (max / rel RMS): repeat 0 / 0, scale 0 0 / 0, scale 0.5 0.925 / 0.709, scale 1 1.153 / 0.964 |
+| Resume | stopped at epoch 10; rerun with `resume=auto`: 384 LoRA tensors restored and verified, seed 52, epochs 11-20, `completed` |
+| Guards | `auto` after finish: "already reached epochs=20" (exit 1); `publish`: exit 0; `seed=43`: prefix `E_smoke_s43_h42e5f2` |
 
 ## 9. Push
 

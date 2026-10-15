@@ -43,6 +43,22 @@ What the check relies on:
 * The instruction is set to ``TASK_INSTRUCTIONS["repaint"]`` (``constants.py:130``). The
   REST API and Gradio do this themselves; ``GenerationParams`` defaults to the text2music
   one (``inference.py:112``).
+
+Determinism: the seed only fixes the initial noise (``prepare_noise``,
+``models/turbo/modeling_acestep_v15_turbo.py:1780-1817``). Each call also VAE-encodes the source
+with ``latent_dist.sample()`` (``core/generation/handler/vae_encode.py:65``), a draw from the
+unseeded global torch RNG. Two same-seed calls therefore condition on slightly different
+source latents and repaint different audio: on the smoke run, max |diff| 0.34-0.42 inside the
+mask, 10 % of the source RMS. Upstream's repaint cache (``inference.py:452-510``) avoids this
+only for ACE-generated Gradio outputs. ``AceStepEngine.repaint`` therefore calls
+``torch.manual_seed(seed)`` before every call. With that, a same-seed repeat and LoRA scale 0
+both reproduce the no-LoRA output exactly, and ``run_check`` requires both (the
+``nolora_repeat`` row and ``strength0``).
+
+The no-LoRA condition uses ``set_use_lora(False)`` (PEFT ``disable_adapter_layers``), not
+``unload_lora()``. At ``ca1e85fe`` the latter restores the decoder backup with mismatched keys
+("Missing keys when restoring decoder", ``lora/lifecycle.py:472-474``) and leaves the adapter
+active: its output differed from the base model as much as scale 1 did.
 """
 
 from __future__ import annotations
@@ -177,14 +193,14 @@ def run_check(engine: Engine, *, source: np.ndarray, src_path: Path, mask: Secti
     _, steps, shift, guidance = VARIANTS[variant]
     cf_s = engine.wav_crossfade_s(mode, repaint_strength) if mode != "aggressive" else 0.0
     lo, hi = touched_span(mask.start, mask.end, cf_s, len(source))
-    plan: list[float | None] = [None] + (list(strengths) if adapter else [])
+    plan: list[tuple[str, float | None]] = [("nolora", None), ("nolora_repeat", None)]
+    plan += [(strength_name(s), s) for s in (strengths if adapter else [])]
     rows, outs = [], {}
-    for s in plan:
+    for name, s in plan:
         engine.set_lora(s)
         y = engine.repaint(src_path=str(src_path), start=mask.start, end=mask.end, caption=caption,
                            lyrics=lyrics, seed=seed, steps=steps, shift=shift, guidance=guidance,
                            mode=mode, strength=repaint_strength)
-        name = strength_name(s)
         sf.write(out / f"{name}.wav", y, SR, subtype="FLOAT")
         outs[name] = y
         row = {"condition": name, "lora_scale": s, **outside_diff(y, source, lo, hi),
@@ -194,13 +210,21 @@ def run_check(engine: Engine, *, source: np.ndarray, src_path: Path, mask: Secti
         rows.append(row)
         log.info("[ravi] repaint %s: %s", name, json.dumps(row))
     base = outs["nolora"]
+    src_rms = rms(source[lo:hi])
     for r in rows:
         y = outs[r["condition"]]
-        n = min(len(y), len(base))
-        r["inside_max_abs_vs_nolora"] = float(np.abs(y[lo:min(hi, n)] - base[lo:min(hi, n)]).max()) if hi > lo else 0.0
+        h = min(hi, len(y), len(base))
+        dd = np.abs(y[lo:h].astype(np.float64) - base[lo:h].astype(np.float64)) if h > lo else np.zeros(0)
+        r["inside_max_abs_vs_nolora"] = float(dd.max()) if dd.size else 0.0
+        r["inside_rel_rms_vs_nolora"] = (rms(dd) / src_rms) if src_rms > 0 else 0.0
+    by = {r["condition"]: r for r in rows}
+    repeat_ok = by["nolora_repeat"]["inside_max_abs_vs_nolora"] <= OUTSIDE_TOL
+    scale0_ok = by["strength0"]["inside_max_abs_vs_nolora"] <= OUTSIDE_TOL if "strength0" in by else None
+    outside_ok = all(r["outside_ok"] is not False for r in rows)
     return {"touched_span": [lo, hi], "wav_crossfade_s": cf_s, "steps": steps, "shift": shift,
-            "guidance": guidance, "rows": rows,
-            "outside_ok": all(r["outside_ok"] is not False for r in rows)}
+            "guidance": guidance, "rows": rows, "outside_ok": outside_ok,
+            "repeat_ok": repeat_ok, "scale0_ok": scale0_ok,
+            "ok": outside_ok and repeat_ok and scale0_ok is not False}
 
 
 class AceStepEngine:
@@ -238,7 +262,8 @@ class AceStepEngine:
             return
         for m in ([self.h.set_use_lora(False)] if scale is None
                   else [self.h.set_use_lora(True), self.h.set_lora_scale(float(scale))]):
-            if not str(m).startswith("✅"):
+            # "✅ ... (skipped N targets)" means some layers kept their old scale.
+            if not str(m).startswith("✅") or "skipped" in str(m):
                 raise SystemExit(f"LoRA control failed: {m}")
 
     def repaint(self, *, src_path, start, end, caption, lyrics, seed, steps, shift, guidance,
@@ -254,6 +279,9 @@ class AceStepEngine:
             seed=seed, thinking=False, use_cot_metas=False, use_cot_caption=False,
             use_cot_language=False, enable_normalization=False)
         cfg = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed], audio_format="wav")
+        import torch
+
+        torch.manual_seed(seed)  # the source VAE encode samples from the global RNG (module docstring)
         res = generate_music(self.h, None, params, cfg, save_dir=None)
         if not res.success or not res.audios:
             raise SystemExit(f"generate_music failed: {res.error or res.status_message}")
@@ -320,10 +348,11 @@ def main(argv: Sequence[str] | None = None, engine: Engine | None = None) -> int
         **res,
     }
     (out / "repaint_check.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(json.dumps({"outside_ok": res["outside_ok"], "rows": [
-        {k: r[k] for k in ("condition", "outside_max_abs", "inside_rms_diff", "inside_max_abs_vs_nolora")}
+    print(json.dumps({k: res[k] for k in ("ok", "outside_ok", "repeat_ok", "scale0_ok")} | {"rows": [
+        {k: r[k] for k in ("condition", "outside_max_abs", "inside_rms_diff", "inside_max_abs_vs_nolora",
+                           "inside_rel_rms_vs_nolora")}
         for r in res["rows"]]}))
-    return 0 if res["outside_ok"] else 1
+    return 0 if res["ok"] else 1
 
 
 if __name__ == "__main__":

@@ -75,7 +75,7 @@ Otherwise it falls back to `sdpa`, then `eager` (`model_loader.py:148-170`), and
 With `require_flash_attn: true` (default) the wrapper refuses to start when the import fails or
 the GPU is older than 8.0. It also refuses to train when preprocessing loaded the DiT with
 anything but `flash_attention_2`. The run's `attn_implementation` is recorded in
-`run_meta.json`. The L40S is 8.9. The import is checked at build time; the kernel runs only on
+`run_meta.json`. The L40S is 8.9 and the A10G 8.6. The import is checked at build time; the kernel runs only on
 the GPU box (SMOKE.md section 3).
 
 ## Data
@@ -276,3 +276,12 @@ Things that differ from what one might assume:
 * `instrumental=True` is not forwarded to the DiT (`inference.py:845-905`); pass
   `lyrics="[Instrumental]"`. `enable_normalization` defaults to `True` and rescales the whole
   output, including the spliced original (`inference.py:998-1012`).
+* The seed does not make repaint reproducible. It fixes only the initial noise (`prepare_noise`,
+  `models/turbo/modeling_acestep_v15_turbo.py:1780-1817`); the source is VAE-encoded with
+  `latent_dist.sample()` from the unseeded global RNG (`core/generation/handler/vae_encode.py:65`)
+  on every call. Call `torch.manual_seed(seed)` before each `generate_music` when outputs must
+  be paired across conditions (same-seed runs otherwise differed by about 10 % of the source
+  RMS inside the mask).
+* For a no-LoRA control on a handler with an adapter, use `set_use_lora(False)`. `unload_lora()`
+  at this commit restores the decoder with mismatched keys and leaves the adapter active
+  (`lora/lifecycle.py:472-474` logs "Missing keys when restoring decoder").
