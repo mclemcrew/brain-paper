@@ -1,10 +1,20 @@
 """Fixed-length training window per track (plan Phase 1 step 8).
 
-Every arm trains on the same 46.997 s window (SA3 ``--duration 47`` rounds to this
-sample count). Tracks no longer than the window are used whole (the trainer pads
-them). Longer tracks are cropped *here*, before training, because upstream
-``train_lora.py`` would otherwise random-crop them and arm E's section summary
-would no longer describe the audio the model hears.
+Every arm trains on the same window, exactly the trainer's ``sample_size``::
+
+    n_frames = (int(duration_s * sr) // downsample) * downsample   # train_lora.py:105
+    win_s    = n_frames / sr
+
+with ``duration_s = 47`` (``--duration 47``) and ``downsample = 4096`` (the SA3
+autoencoder's downsampling ratio), the same formula as
+:func:`ravi.train.sa3_lora.scan_dataset`. At 44.1 kHz that is 2,072,576 frames
+(46.99719 s); at 48 kHz 2,252,800 frames (46.93333 s). :func:`window_frames` and
+:func:`window_seconds` compute it; :data:`WIN_S` is the 44.1 kHz value.
+
+Tracks no longer than the window are used whole (the trainer pads them). Longer
+tracks are cropped *here*, before training, because upstream ``train_lora.py`` would
+otherwise random-crop them and arm E's section summary would no longer describe the
+audio the model hears.
 
 Window choice for a long track (deterministic):
 
@@ -21,10 +31,11 @@ Window choice for a long track (deterministic):
 With no labels the window is ``[0, win_s]``. In practice this means "start at 0 and
 cut at ``win_s``" unless shifting the window lands *both* edges on boundaries.
 
-The returned segments are the label segments clipped to the window (absolute
-times, in order); a segment is kept only if it overlaps the window by at least
-``min_overlap_s`` (1.0 s), so a sliver of the next section at the cut is not
-reported in the caption.
+The returned segments are the label segments clipped to the window (absolute times,
+in order). A segment that a window edge cuts is kept only if at least
+``min_overlap_s`` (1.0 s) of it remains inside, so a sliver of the next section at
+the cut is not reported in the caption. Segments that lie entirely inside the window
+are always kept, however short (a 0.6 s transition the model does hear).
 """
 
 from __future__ import annotations
@@ -34,10 +45,30 @@ from typing import Sequence
 
 from ravi.structure.labels import Segment
 
-WIN_S = 46.997
+#: Training clip length passed to the trainer (``--duration``), seconds.
+TRAIN_DURATION_S = 47.0
+#: SA3 autoencoder downsampling ratio; the trainer floors the clip to a multiple of it.
+DOWNSAMPLE = 4096
 MIN_OVERLAP_S = 1.0
 ALIGN_TOL_S = 1.0
 _EPS = 1e-9
+
+
+def window_frames(sr: int, duration_s: float = TRAIN_DURATION_S, downsample: int = DOWNSAMPLE) -> int:
+    """The trainer's ``sample_size`` at ``sr``: ``(int(duration_s * sr) // downsample) * downsample``."""
+    n = (int(duration_s * sr) // int(downsample)) * int(downsample)
+    if n <= 0:
+        raise ValueError(f"window of {duration_s} s at {sr} Hz with downsample {downsample} is empty")
+    return n
+
+
+def window_seconds(sr: int, duration_s: float = TRAIN_DURATION_S, downsample: int = DOWNSAMPLE) -> float:
+    """``window_frames(...) / sr``."""
+    return window_frames(sr, duration_s, downsample) / sr
+
+
+#: Window length at 44.1 kHz: 2,072,576 / 44,100 = 46.99719 s.
+WIN_S = window_seconds(44100)
 
 
 @dataclass(frozen=True)
@@ -71,10 +102,15 @@ def _dist(x: float, pts: Sequence[float]) -> float:
 def clip_segments(
     segments: Sequence[Segment], start: float, end: float, min_overlap_s: float = MIN_OVERLAP_S
 ) -> list[Segment]:
+    """Segments clipped to ``[start, end]``. ``min_overlap_s`` applies only to segments a
+    window edge cuts; segments entirely inside the window are kept whatever their length."""
     out = []
     for s in sorted(segments, key=lambda s: (s.start, s.end)):
         a, b = max(s.start, start), min(s.end, end)
-        if b - a >= min_overlap_s - _EPS:
+        if b <= a:
+            continue
+        contained = s.start >= start - _EPS and s.end <= end + _EPS
+        if contained or b - a >= min_overlap_s - _EPS:
             out.append(Segment(a, b, s.label))
     return out
 
