@@ -34,24 +34,55 @@ within ``tol_s`` (default 0.3 s) of the seam. Positive = the novelty peaks at th
 abrupt change); about 0 = no local peak. Indices outside the curve are clamped to its ends.
 
 **Seam delta**, :func:`seam_delta`: ``seam_score(generated) - seam_score(original)`` at the same
-seam times; real section boundaries carry novelty too, so the original's own peak is
-subtracted. Lower is better; 0 = as smooth (or as sharp) as the real boundary.
+seam times; the reference is the original *at the same position*, so whatever novelty the
+original has there is subtracted. Lower is better (signed: negative = smoother than the
+original there); ``run_eval`` also reports ``abs_seam_delta`` (mean of ``|delta|`` over the two
+seams: 0 = the original's local structure is reproduced either way). Geometry caveat: the mask
+is the section padded by ``pad_s`` (1 s, ``select_regions``), so a seam sits ``pad_s`` *inside the
+neighbouring section*, not on the real section boundary, which lies inside the mask. With the
+2 s kernel the original's boundary novelty peak is 1 s from the seam and its curvature there is
+usually small or negative; the regenerated audio must re-create that boundary inside the mask
+(see the structure-consistency metric in ``run_eval``), and the seam itself should look like
+the middle of a section.
 
-**Beat regularity**, :func:`beat_regularity`: beats from one :func:`librosa.beat.beat_track`
+**Beat-grid agreement** (primary rhythmic-continuity metric), :func:`beat_grid_agreement`:
+beats tracked over the whole original context and over the whole generated context with the
+*same* tracker, :func:`grid_beats`: :func:`librosa.beat.beat_track` with ``bpm`` fixed to the
+original context's global tempo (:func:`global_tempo`) and a loose ``tightness`` of
+:data:`GRID_TIGHTNESS` (10; librosa's default is 100). Both choices are measured (librosa
+1.0.0): estimating each file's tempo separately makes the tracker flip phase on near-identical
+audio (a corpus track plus -50 dB noise: agreement 0.32 at both seams), which the shared
+orig-tempo prior removes (1.0 on all five tracks and both seams); and with ``tightness=100``
+the dynamic programme holds the period through a 120 -> 80 BPM jump (agreement 1.0), while 10
+lets it follow the generated onsets (0.69; a 250 ms phase jump gives 0.44-0.5 at any tightness;
+near-identical real audio 0.91-1.0; the original context with the region replaced by another
+track 0.29-0.70). For each seam, the orig beats within ``±window_s`` (default 4 s) and, for each, the
+distance to the nearest generated beat. ``agree`` = fraction within ``±tol_s`` (70 ms, the
+usual beat-tracking F-measure tolerance), ``offset`` = mean absolute distance (s). 1 / 0 = the
+generated audio keeps the original's beat grid across the seam; a tempo or phase jump lowers
+``agree`` and raises ``offset``. NaN with fewer than 3 orig beats in the window. Unlike the IBI
+CV below this compares against the original's *grid*, so a steady but shifted or re-tempoed
+continuation counts as a failure.
+
+**Beat regularity** (secondary), :func:`beat_regularity`: beats from one :func:`librosa.beat.beat_track`
 pass over the *whole* file (not per region: short-window tempo estimates octave-error), then
 for each seam the inter-beat intervals of the beats within ``±window_s`` (default 4 s) and their
 coefficient of variation ``std / mean`` (``ddof=0``). The CV is scale-free, so the tracker's
 choice of metrical level (octave ambiguity) does not change it, while a tempo or phase jump at
 the seam raises it. NaN with fewer than 3 beats in the window. Lower = steadier.
-The tracker is given a *time-varying* tempo (``tempo="local"``, default): the per-frame
-autocorrelation tempo of :func:`librosa.feature.tempo` (``aggregate=None``, 8 s window) passed as
-``bpm``. With librosa's default single global tempo and ``tightness=100`` the dynamic programme
-keeps a constant period across a tempo change: on a click track jumping 120 -> 80 BPM at the
-seam it returns IBI CV 0.023, the same as a steady 120 BPM track, versus 0.20 with the local
-tempo (120 -> 160: 0.022 vs 0.16; checked with librosa 1.0.0). ``tempo="global"`` keeps the
-default behaviour. Caveat: a local tempo estimate that flips metrical level inside the window
-also raises the CV; it does so for the original too, so :func:`beat_regularity` of the original
-at the same seams is reported alongside (``beat_cv_delta`` in ``run_eval``).
+Tempo mode (``tempo``, default ``"global"``, for every beat function here): ``"global"`` is
+librosa's default single-tempo tracker; ``"local"`` passes the per-frame autocorrelation tempo
+of :func:`librosa.feature.tempo` (``aggregate=None``, 8 s window) as ``bpm``. The trade-off,
+measured with librosa 1.0.0: with one global tempo and ``tightness=100`` the dynamic programme
+keeps a constant period across a tempo change (click track 120 -> 80 BPM at the seam: IBI CV
+0.023, the same as a steady track, vs 0.20 with ``"local"``), but on *unedited* real music the
+local tempo curve flips metrical level (per-frame estimates spanning 99-199 BPM within a track)
+and the local tracker's CV is 0.12-0.21 at 5 of 13 positions on five corpus tracks, against
+0.018-0.040 everywhere with ``"global"``. A metric that fires on the original cannot measure
+the edit, so the default is ``"global"``, the IBI CV is secondary, and the primary rhythmic
+metric is the beat-grid agreement (which a global-tempo tracker on the generated audio still
+fails when the continuation drifts off the original's grid). ``beat_cv_delta`` in ``run_eval``
+is the per-seam difference to the original at the same seams, then the NaN-mean.
 
 **Key**, :func:`estimate_key` / :func:`key_agreement`: CQT chroma (hop 512 at 22,050 Hz)
 summed over time, Pearson-correlated with the 24 rotations of the Krumhansl-Kessler major and
@@ -85,6 +116,11 @@ __all__ = [
     "seam_delta",
     "beat_times",
     "beat_regularity",
+    "beat_grid_agreement",
+    "grid_beats",
+    "global_tempo",
+    "BEAT_TOL_S",
+    "GRID_TIGHTNESS",
     "KeyEstimate",
     "estimate_key",
     "key_agreement",
@@ -97,6 +133,9 @@ N_FFT = 4096
 DEFAULT_KERNEL_S = 2.0
 KEY_CONF_GATE = 1.1
 KEY_MIN_R = 0.6
+BEAT_TOL_S = 0.07
+DEFAULT_TEMPO = "global"
+GRID_TIGHTNESS = 10.0
 
 # Krumhansl & Kessler (1982) probe-tone profiles, C major / C minor (Krumhansl 1990, p. 30).
 KK_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
@@ -203,7 +242,7 @@ def seam_delta(
     return g - o
 
 
-def beat_times(audio: np.ndarray, sr: int, tempo: str = "local") -> np.ndarray:
+def beat_times(audio: np.ndarray, sr: int, tempo: str = DEFAULT_TEMPO) -> np.ndarray:
     """Beat times (s) from one whole-file :func:`librosa.beat.beat_track` pass (hop 512);
     ``tempo="local"`` passes the per-frame tempo curve as ``bpm`` (module docstring)."""
     import librosa
@@ -220,9 +259,33 @@ def beat_times(audio: np.ndarray, sr: int, tempo: str = "local") -> np.ndarray:
     return np.asarray(beats, dtype=np.float64)
 
 
+def _onset_env(audio: np.ndarray, sr: int) -> np.ndarray:
+    import librosa
+
+    return librosa.onset.onset_strength(y=_prep(audio, sr), sr=FEATURE_SR, hop_length=512)
+
+
+def global_tempo(audio: np.ndarray, sr: int) -> float:
+    """librosa's single global tempo estimate (BPM) of the whole file."""
+    import librosa
+
+    return float(np.atleast_1d(librosa.feature.tempo(onset_envelope=_onset_env(audio, sr), sr=FEATURE_SR,
+                                                     hop_length=512))[0])
+
+
+def grid_beats(audio: np.ndarray, sr: int, bpm: float, tightness: float = GRID_TIGHTNESS) -> np.ndarray:
+    """Beat times (s) of the whole file tracked at a *given* tempo ``bpm`` (the original's) with
+    a loose ``tightness`` (module docstring: beat-grid agreement)."""
+    import librosa
+
+    _, beats = librosa.beat.beat_track(onset_envelope=_onset_env(audio, sr), sr=FEATURE_SR, hop_length=512,
+                                       bpm=float(bpm), tightness=float(tightness), units="time")
+    return np.asarray(beats, dtype=np.float64)
+
+
 def beat_regularity(
     audio: np.ndarray, sr: int, t_seams: Sequence[float], window_s: float = 4.0,
-    beats: np.ndarray | None = None, tempo: str = "local",
+    beats: np.ndarray | None = None, tempo: str = DEFAULT_TEMPO,
 ) -> np.ndarray:
     """Inter-beat-interval CV (``std/mean``) of the beats within ``±window_s`` of each seam.
 
@@ -237,6 +300,37 @@ def beat_regularity(
         ibi = np.diff(w)
         out.append(float(np.std(ibi) / np.mean(ibi)) if np.mean(ibi) > 0 else math.nan)
     return np.array(out, dtype=np.float64)
+
+
+def beat_grid_agreement(
+    gen_audio: np.ndarray | None, orig_audio: np.ndarray | None, sr: int, t_seams: Sequence[float],
+    window_s: float = 4.0, tol_s: float = BEAT_TOL_S, gen_beats: np.ndarray | None = None,
+    orig_beats: np.ndarray | None = None, tightness: float = GRID_TIGHTNESS, min_beats: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(agree, offset_s)`` per seam: the fraction of the original's beats within ``±window_s``
+    of the seam that have a generated beat within ``±tol_s``, and their mean absolute distance
+    to the nearest generated beat (module docstring). Beats are whole-file :func:`grid_beats`
+    of each audio at the original's :func:`global_tempo` unless passed in."""
+    bpm = global_tempo(orig_audio, sr) if (orig_beats is None or gen_beats is None) else None
+    ob = grid_beats(orig_audio, sr, bpm, tightness) if orig_beats is None else np.asarray(orig_beats, np.float64)
+    gb = grid_beats(gen_audio, sr, bpm, tightness) if gen_beats is None else np.asarray(gen_beats, np.float64)
+    gb = np.sort(gb)
+    agree, offs = [], []
+    for t in t_seams:
+        w = ob[(ob >= float(t) - window_s) & (ob <= float(t) + window_s)]
+        if w.size < min_beats:
+            agree.append(math.nan)
+            offs.append(math.nan)
+            continue
+        if gb.size == 0:
+            agree.append(0.0)
+            offs.append(math.nan)
+            continue
+        j = np.clip(np.searchsorted(gb, w), 1, max(1, gb.size - 1))
+        near = np.minimum(np.abs(w - gb[j - 1]), np.abs(w - gb[np.minimum(j, gb.size - 1)]))
+        agree.append(float(np.mean(near <= tol_s + 1e-9)))
+        offs.append(float(np.mean(near)))
+    return np.array(agree, dtype=np.float64), np.array(offs, dtype=np.float64)
 
 
 class KeyEstimate(NamedTuple):

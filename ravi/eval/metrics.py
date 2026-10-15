@@ -24,7 +24,28 @@ the ``O(1/N)`` bias; drawing *without* replacement (``n <= N``) makes the expect
 ``FAD_pop + b/n`` and the intercept an estimate of the population FAD. We therefore default to
 ``replace=False`` (our reported FAD∞) and keep ``replace=True`` to reproduce fadtk; both are
 tested on Gaussians with a known answer. Default grid: 25 sizes ``linspace(min_n, N)`` with
-``min_n = min(500, N // 2)``, ``n_draws=1`` per size (fadtk), seeded.
+``min_n = max(3 d, 500)`` (``d`` = embedding dimension), ``n_draws=1`` per size (fadtk), seeded.
+The floor matters: for ``n`` comparable to ``d`` the sample covariance is rank-deficient and
+``E[FAD(n)]`` is not linear in ``1/n``, so a fit over ``n < d`` extrapolates to the wrong
+intercept with a deceptively high R² (768-d Gaussian with a power-law spectrum, ``N = 2000``:
+the old ``min(500, N // 2)`` grid gave FAD∞ 0.31 at R² 0.994 for a true 0.54).
+
+**PCA** (:func:`pca_fit`, :func:`pca_project`; ``run_eval --pca-dims``, default 64): FAD, FAD∞
+and KAD are computed after projecting both sets onto the top ``k`` principal axes of the
+*reference* embeddings (mean and axes fitted on the reference only, so every condition is
+projected identically). With ``k = 64`` the grid floor is ``max(192, 500) = 500`` rows, well above
+``k``, and in the simulation above PCA'd FAD∞ is within 7% of the true value (unit-tested at 15%).
+The reduced-space values are what we report; the full-dimension plain FAD is kept only as a
+``_naive`` diagnostic.
+
+**Clip-level bootstrap** (:func:`clip_bootstrap`): windows of one clip are strongly dependent,
+so a CI must resample *clips*: each resample draws the condition's clips with replacement, takes
+all their windows, and recomputes FAD∞ and KAD; percentile interval over ``n_boot`` (default 200)
+seeded resamples. Duplicated clips inflate the within-set terms a little (the resample has fewer
+distinct clips), so the interval is approximate and slightly conservative. FAD∞ and KAD depend on
+the number of clips and windows, so values are comparable only *between conditions at matched
+n* (``run_eval`` subsamples every condition to the same clip count): they are relative
+comparisons, not unbiased absolute distances.
 
 **KAD** (Chung, Eu, Lee, Choi, Nam, Chon, "KAD: No More FAD! An Effective and Efficient
 Evaluation Metric for Audio Generation", arXiv:2502.15602, 2025, Eqs. 4-5), :func:`kad`:
@@ -49,7 +70,10 @@ regenerated region and the embedding of the original audio of the same region (p
 
 **Memorisation check**, :func:`memorisation_check`: for every generated row the maximum cosine
 to any training row and that row's index; flagged when the maximum exceeds ``thresh`` (0.95,
-plan Phase 4.1).
+plan Phase 4.1). A fixed threshold has no calibration (MERT layer-12 windows of *different*
+tracks already reach cosine > 0.95), so ``run_eval`` flags on CLAP only and also reports a
+null-calibrated threshold: the 99th percentile of the same statistic for the held-out test
+originals against the training set (:func:`null_threshold`).
 """
 
 from __future__ import annotations
@@ -66,6 +90,15 @@ __all__ = [
     "fad",
     "FadInf",
     "fad_inf",
+    "fad_inf_min_n",
+    "Pca",
+    "pca_fit",
+    "pca_project",
+    "KadGen",
+    "kad_gen",
+    "kad_from_counts",
+    "clip_bootstrap",
+    "null_threshold",
     "median_pairwise_distance",
     "KadRef",
     "kad_reference",
@@ -73,6 +106,7 @@ __all__ = [
     "cosine_rows",
     "clap_text_audio_score",
     "region_similarity",
+    "centred_cosine",
     "Memorisation",
     "memorisation_check",
 ]
@@ -149,6 +183,14 @@ class FadInf(NamedTuple):
     points: list  # [(n, fad), ...]
     fad_full: float  # plain FAD with all generated rows
     replace: bool
+    n_lo: int  # smallest / largest subset size of the fit
+    n_hi: int
+    d: int  # embedding dimension
+
+
+def fad_inf_min_n(d: int) -> int:
+    """Default FAD∞ grid floor ``max(3 d, 500)`` (module docstring)."""
+    return max(3 * int(d), 500)
 
 
 def fad_inf(
@@ -164,9 +206,10 @@ def fad_inf(
     """FAD extrapolated to infinite generated-set size (Gui et al. 2023; see module docstring).
 
     ``sizes``: the subset sizes ``n`` (default ``linspace(min_n, N, n_steps)`` rounded, unique;
-    ``min_n = min(500, N // 2)``, at least 2). Each size is drawn ``n_draws`` times and the FADs
-    averaged before the fit. ``replace=False`` (default) draws without replacement (``n <= N``);
-    ``replace=True`` reproduces fadtk 1.1.0.
+    ``min_n`` default :func:`fad_inf_min_n` ``= max(3 d, 500)``; ``N < min_n`` raises
+    ``ValueError``). Each size is drawn ``n_draws`` times and the FADs averaged before the fit.
+    ``replace=False`` (default) draws without replacement (``n <= N``); ``replace=True``
+    reproduces fadtk 1.1.0.
     """
     ref = _stats_of(ref_emb, "ref_emb")
     g = _as2d(gen_emb, "gen_emb")
@@ -174,7 +217,9 @@ def fad_inf(
     if n_all < 4:
         raise ValueError(f"fad_inf needs >= 4 generated rows, got {n_all}")
     if sizes is None:
-        lo = max(2, min(500, n_all // 2) if min_n is None else int(min_n))
+        lo = max(2, fad_inf_min_n(g.shape[1]) if min_n is None else int(min_n))
+        if n_all <= lo:
+            raise ValueError(f"fad_inf: {n_all} generated rows <= grid floor min_n={lo} (d={g.shape[1]})")
         sizes = np.unique(np.round(np.linspace(lo, n_all, n_steps)).astype(int))
     sizes = [int(n) for n in sizes]
     if len(set(sizes)) < 2:
@@ -198,7 +243,43 @@ def fad_inf(
     r2 = 1.0 - float(np.sum(resid**2)) / ss_tot if ss_tot > 0 else math.nan
     full = gaussian_stats(g)
     return FadInf(float(intercept), float(slope), r2, points,
-                  frechet_distance(ref.mu, ref.cov, full.mu, full.cov), bool(replace))
+                  frechet_distance(ref.mu, ref.cov, full.mu, full.cov), bool(replace),
+                  int(min(sizes)), int(max(sizes)), int(g.shape[1]))
+
+
+# --------------------------------------------------------------------------- PCA
+
+
+class Pca(NamedTuple):
+    mean: np.ndarray  # [d]
+    components: np.ndarray  # [d, k], columns = principal axes, descending variance
+    explained: float  # fraction of the reference variance kept
+    k: int
+    d: int
+
+
+def pca_fit(ref_emb: np.ndarray, k: int) -> Pca:
+    """Top-``k`` principal axes of the *reference* embeddings (eigendecomposition of the
+    ``ddof=1`` covariance). ``k`` is capped at ``min(d, n - 1)``."""
+    x = _as2d(ref_emb, "ref_emb")
+    n, d = x.shape
+    k = int(min(int(k), d, n - 1))
+    if k < 1:
+        raise ValueError(f"pca_fit: need k >= 1 and >= 2 rows, got k={k}, n={n}")
+    mu = x.mean(axis=0)
+    cov = np.cov(x, rowvar=False, ddof=1).reshape(d, d)
+    w, v = np.linalg.eigh(0.5 * (cov + cov.T))
+    order = np.argsort(w)[::-1]
+    w, v = np.clip(w[order], 0.0, None), v[:, order]
+    total = float(w.sum())
+    return Pca(mu, v[:, :k], float(w[:k].sum() / total) if total > 0 else math.nan, k, d)
+
+
+def pca_project(p: Pca, x: np.ndarray) -> np.ndarray:
+    x = _as2d(x, "x")
+    if x.shape[1] != p.d:
+        raise ValueError(f"pca_project: dimension {x.shape[1]} != fitted {p.d}")
+    return (x - p.mean) @ p.components
 
 
 # --------------------------------------------------------------------------- KAD
@@ -312,6 +393,79 @@ def kad(
     return float(scale * (kxx + kyy - 2.0 * kxy))
 
 
+class KadGen(NamedTuple):
+    """Generated-side kernel sums for :func:`kad_from_counts` (bootstrap over clips)."""
+
+    kyy: np.ndarray  # [n, n] kernel matrix of the generated rows
+    kxy_col: np.ndarray  # [n] mean kernel value of each generated row to the reference
+    kxx: float  # unbiased reference term
+    scale: float
+
+
+def kad_gen(ref: KadRef, gen_emb: np.ndarray, scale: float = KAD_SCALE) -> KadGen:
+    y = _as2d(gen_emb, "gen_emb")
+    gamma = 1.0 / (2.0 * ref.bandwidth**2)
+    yn = np.einsum("ij,ij->i", y, y)
+    kyy = _kernel(_sqdist(y, y, yn, yn), gamma, ref.kernel)
+    col = np.zeros(y.shape[0])
+    for i in range(0, ref.x.shape[0], _BLOCK):
+        col += _kernel(_sqdist(ref.x[i : i + _BLOCK], y, ref.sqnorm[i : i + _BLOCK], yn), gamma, ref.kernel).sum(axis=0)
+    m = ref.x.shape[0]
+    return KadGen(kyy, col / m, ref.kxx_offdiag_sum / (m * (m - 1)), float(scale))
+
+
+def kad_from_counts(g: KadGen, counts: np.ndarray) -> float:
+    """Unbiased KAD of the multiset that holds generated row ``a`` ``counts[a]`` times: equal to
+    :func:`kad` on the expanded rows (every pair of distinct positions, ``k(x, x) = 1``)."""
+    c = np.asarray(counts, dtype=np.float64)
+    n = float(c.sum())
+    if n < 2:
+        return math.nan
+    kyy = (float(c @ g.kyy @ c) - float(c @ np.diag(g.kyy))) / (n * (n - 1))
+    kxy = float(c @ g.kxy_col) / n
+    return float(g.scale * (g.kxx + kyy - 2.0 * kxy))
+
+
+def clip_bootstrap(
+    ref_stats: GaussianStats, kref: KadRef | None, gen_emb: np.ndarray, owner: np.ndarray,
+    n_boot: int = 200, seed: int = DEFAULT_SEED, ci: float = 0.95, min_n: int | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Clip-level bootstrap CIs of FAD∞ and KAD (module docstring).
+
+    ``owner[i]``: the clip of generated row ``i``. Each resample draws the clips with
+    replacement (as many as there are), takes all of their rows, and recomputes FAD∞
+    (:func:`fad_inf`, without replacement inside the resample, same ``min_n``) and KAD
+    (:func:`kad_from_counts`, exact for the resampled multiset). Returns
+    ``{"fad_inf": (lo, hi), "kad": (lo, hi)}``; a resample too small for FAD∞ is skipped and an
+    interval needs at least 10 successful resamples (else ``(nan, nan)``)."""
+    g = _as2d(gen_emb, "gen_emb")
+    owner = np.asarray(owner)
+    clips = np.unique(owner)
+    rows_of = [np.flatnonzero(owner == c) for c in clips]
+    rng = np.random.default_rng(seed)
+    kg = kad_gen(kref, g) if kref is not None else None
+    fi, kd = [], []
+    for _ in range(int(n_boot)):
+        pick = rng.integers(0, clips.size, size=clips.size)
+        idx = np.concatenate([rows_of[j] for j in pick])
+        try:
+            fi.append(fad_inf(ref_stats, g[idx], min_n=min_n, replace=False, seed=int(rng.integers(2**31))).score)
+        except ValueError:
+            pass
+        if kg is not None:
+            kd.append(kad_from_counts(kg, np.bincount(idx, minlength=g.shape[0])))
+    a = (1.0 - ci) / 2.0
+
+    def _q(v: list[float]) -> tuple[float, float]:
+        v = [x for x in v if np.isfinite(x)]
+        if len(v) < 10:
+            return math.nan, math.nan
+        lo, hi = np.quantile(v, [a, 1.0 - a])
+        return float(lo), float(hi)
+
+    return {"fad_inf": _q(fi), "kad": _q(kd)}
+
+
 # --------------------------------------------------------------------------- cosine metrics
 
 
@@ -337,6 +491,20 @@ def clap_text_audio_score(text_emb: np.ndarray, audio_emb: np.ndarray) -> np.nda
 def region_similarity(gen_region_emb: np.ndarray, orig_region_emb: np.ndarray) -> np.ndarray:
     """Cosine between each regenerated region and the original audio of the same region."""
     return cosine_rows(gen_region_emb, orig_region_emb)
+
+
+def centred_cosine(a: np.ndarray, b: np.ndarray, centre: np.ndarray) -> np.ndarray:
+    """Row-wise cosine of ``a - centre`` and ``b - centre`` (``centre``: the reference mean).
+    Removes the common offset that makes every MERT pair look similar (anisotropy)."""
+    c = np.asarray(centre, dtype=np.float64)
+    return cosine_rows(np.atleast_2d(a) - c, np.atleast_2d(b) - c)
+
+
+def null_threshold(null_max_cos: np.ndarray, q: float = 99.0) -> float:
+    """``q``-th percentile of a null distribution of memorisation scores (NaN if empty)."""
+    v = np.asarray(null_max_cos, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    return float(np.percentile(v, q)) if v.size else math.nan
 
 
 class Memorisation(NamedTuple):

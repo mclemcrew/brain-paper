@@ -32,6 +32,9 @@
 #                         signal.resample_poly.
 #   soundfile, pandas, pyarrow   WAV I/O and the parquet/CSV outputs (same pins as docker/captioner).
 #   huggingface-hub==0.33.1      hf_hub_download for the CLAP checkpoint (+ huggingface-cli).
+#   pyloudnorm==0.1.1     BS.1770 integrated loudness for the -16 LUFS normalisation before CLAP
+#                         (ravi.eval.embed.lufs_normalise = ravi.data.prepare_audio.normalise);
+#                         0.1.1 is the last release before the cut and requires future.
 # laion-clap's metadata also pulls wandb/webdataset/h5py/ftfy/... ; they are installed so its
 # requirements are met (the build checks this) although the inference path does not use wandb.
 # nnAudio is not installed: MERT's remote code only needs it for the CQT variant (v1-95M has
@@ -47,6 +50,7 @@ decorator==5.2.1
 filelock==3.18.0
 fsspec==2025.5.1
 ftfy==6.3.1
+future==1.0.0
 gitdb==4.0.12
 gitpython==3.1.44
 h5py==3.14.0
@@ -74,6 +78,7 @@ pyarrow==19.0.1
 pycparser==2.22
 pydantic==2.11.7
 pydantic-core==2.33.2
+pyloudnorm==0.1.1
 python-dateutil==2.9.0.post0
 pytz==2025.2
 pyyaml==6.0.2
