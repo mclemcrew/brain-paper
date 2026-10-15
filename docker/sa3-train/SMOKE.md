@@ -21,52 +21,39 @@ container on the default bridge network then cannot reach the instance role. Run
 container with `--network host` whenever it needs AWS credentials (`s3_out`,
 `hf_token_ssm_param`), or pass `HF_TOKEN` in from the host as shown below.
 
-## 1. Smoke data (arm B captions, 32 clips, cropped to the 47 s window)
+## 1. Smoke data (arm B, built by `make_arms`)
 
-Until `ravi/captions/make_arms.py` exists, build a small arm-B-style directory on the Mac
-from the Phase 1 outputs. Every WAV gets a sibling `.txt`, and every clip is cropped to the
-trainer's window of exactly 2,072,576 samples (46.997 s), so upstream never random-crops
-(`long_clip_policy: error` in `smoke.yaml` checks this).
-
-Caption files hold fields separated by `␞` (U+241E, `caption_aug.field_sep`), the trigger
-`rvkr` first: `rvkr␞{human caption}␞{genre tag}`. Augmentation shuffles and drops whole
-fields only, so commas inside the human caption are kept. The model always sees the fields
-joined with `", "` (`join_sep`), including in the unaugmented demos.
+The arms come from `ravi.captions.make_arms`. Build arm B for the train and val splits on
+the Mac (same manifest, splits and label exports as Phase 1):
 
 ```bash
-.venv/bin/python - <<'EOF'
-import json
-from pathlib import Path
-
-import pandas as pd
-import soundfile as sf
-
-FS = "\u241e"                                       # caption_aug.field_sep
-WINDOW = (int(47 * 44100) // 4096) * 4096          # train_lora.py:105 -> 2072576
-m = pd.read_parquet("manifests/tracks.parquet").set_index("track_id")
-train = json.load(open("manifests/splits.json"))["train"]
-out = Path("prepared/smoke_B"); out.mkdir(parents=True, exist_ok=True)
-n = 0
-for tid in train:
-    r = m.loc[tid]
-    src = Path("prepared/44100") / f"{tid}.wav"
-    if (r.caption_is_junk or not isinstance(r.human_caption, str)
-            or not isinstance(r.human_genre_tag, str) or not src.exists()):
-        continue
-    audio, sr = sf.read(src, frames=WINDOW, dtype="float32", always_2d=True)
-    assert sr == 44100
-    sf.write(out / src.name, audio, sr, subtype="FLOAT")
-    fields = ["rvkr", " ".join(r.human_caption.split()), r.human_genre_tag.strip()]
-    (out / src.name).with_suffix(".txt").write_text(FS.join(fields), encoding="utf-8")
-    n += 1
-    if n == 32:
-        break
-print(n, "clips in", out)
-EOF
-rsync -a --exclude prepared --exclude .venv --exclude node_modules ./ ubuntu@$IP:~/brain-paper/
-rsync -a prepared/smoke_B/ ubuntu@$IP:~/ravi/data/B_smoke/
+.venv/bin/python -m ravi.captions.make_arms --manifest manifests/tracks.parquet \
+    --splits manifests/splits.json --labels-dir ~/Downloads/labels \
+    --prepared-root prepared --sr 44100 --out-root data/arms --arms B --split train,val
+python3 -c "import json; print(json.load(open('data/arms/arms_summary.json'))['arms']['B']['n_tracks'])"
+rsync -a --exclude prepared --exclude data --exclude .venv --exclude node_modules ./ ubuntu@$IP:~/brain-paper/
+rsync -a data/arms/B/ ubuntu@$IP:~/ravi/data/arms/B/
 ssh -i ~/.ssh/fxjepa-oct2026.pem ubuntu@$IP
 ```
+
+This writes `data/arms/B/{train,val}/` with one `{track_id}.wav` and one `{track_id}.txt` per
+track, plus `filelist.txt`, `manifest.csv` and `trackset.sha256`. The trainer reads
+`{arm}/train` (here `~/ravi/data/arms/B/train`, mounted at `/data/train`), never `{arm}`
+itself, which also holds `val`. The smoke run trains on all of `B/train`; 300 steps take the
+same time whatever the number of clips. Write down `N_TRAIN`, the `train` count printed above.
+
+Window: every clip is at most the trainer's `sample_size`,
+`(int(47*sr)//4096)*4096` = **2,072,576 samples** at 44.1 kHz (46.997 s, `train_lora.py:105`).
+`make_arms` crops longer tracks to a deterministic window (start 0 unless a window whose
+edges sit on section boundaries is cleaner, `ravi/captions/windows.py`;
+`{track_id}.window.json` records where), so upstream never random-crops.
+`long_clip_policy: error` in `smoke.yaml` checks this.
+
+Caption files hold fields separated by `␞` (U+241E, `caption_aug.field_sep`), the trigger
+`rvkr` first: `rvkr␞{human caption}␞{genre tag}`. A junk caption falls back to
+`rvkr␞{genre tag or ID3 tags}`. Augmentation shuffles and drops whole fields only, so
+commas inside the human caption are kept. The model always sees the fields joined with
+`", "` (`join_sep`), including in the unaugmented demos.
 
 `smoke.yaml` protects field 1 (the human caption) from being dropped
 (`non_droppable_fields: [1]`), so `p_drop_field` can only drop the genre tag.
@@ -77,6 +64,7 @@ ssh -i ~/.ssh/fxjepa-oct2026.pem ubuntu@$IP
 cd ~/brain-paper
 PUSH=0 PROFILE= docker/sa3-train/build_and_push.sh | tee ~/build.log
 IMG=$(tail -1 ~/build.log)           # 297416720456.dkr.ecr.us-east-1.amazonaws.com/ravi-sa3-train:<sha>-sa3-77e0398c
+docker tag "$IMG" ravi-sa3-train:dev # the name section 6 uses
 ```
 
 The build log should end its sanity step with
@@ -103,12 +91,12 @@ means the wheel does not match torch's ABI. In that case rebuild with
 
 ```bash
 docker run --rm \
-  -v ~/ravi/data/B_smoke:/data/train:ro \
+  -v ~/ravi/data/arms/B/train:/data/train:ro \
   -v ~/brain-paper/docker/sa3-train/smoke.yaml:/config/smoke.yaml:ro \
   "$IMG" --config /config/smoke.yaml --dry-run
 ```
 
-Expected: `[ravi] data: {"sample_size": 2072576, ..., "n_audio": 32, "n_missing_txt": 0,
+Expected: `[ravi] data: {"sample_size": 2072576, ..., "n_audio": <N_TRAIN>, "n_missing_txt": 0,
 "n_bad_trigger": 0, "n_longer_than_window": 0, ...}`, then `"identity": {"prefix":
 "B_smoke_s42_h<hash6>", ...}`, `"resume": "none"` and an argv containing
 `--model medium-base ... --rank 16 --adapter_type dora-rows ... --steps 300 ... --duration 47.0
@@ -125,7 +113,7 @@ export HF_TOKEN=$(aws ssm get-parameter --region us-east-1 --name /uaudio/hf_tok
 mkdir -p ~/ravi/hf_home ~/ravi/smoke/{checkpoints,model,output,work}
 docker run --rm --gpus all --shm-size 16g --network host \
   -e HF_TOKEN \
-  -v ~/ravi/data/B_smoke:/data/train:ro \
+  -v ~/ravi/data/arms/B/train:/data/train:ro \
   -v ~/ravi/hf_home:/opt/hf_home \
   -v ~/ravi/smoke/checkpoints:/opt/ml/checkpoints \
   -v ~/ravi/smoke/model:/opt/ml/model \
@@ -149,7 +137,7 @@ downloads medium-base and T5Gemma into `~/ravi/hf_home`.
 |---|---|
 | `[ravi] env: {... "gpu": "NVIDIA L40S", "flash_attn_import": "ok", ...}` | wrapper preflight |
 | `[ravi] caption augmentation installed: {..., "field_sep": "\u241e", ...}` | `ravi/train/_launch_train_lora.py` |
-| `Found 32 files` | `stable_audio_3/data/dataset.py:230` |
+| `Found <N_TRAIN> files` | `stable_audio_3/data/dataset.py:230` |
 | `LoRA config: rank=16, alpha=16, adapter_type=dora-rows` and `  exclude: ['seconds_total']` | `training/diffusion.py:93-97` |
 | `lora layers: <N>` | `training/diffusion.py:117` |
 | `Demo sample 0..3: prompt=rvkr, ... seconds_total=47` (clean captions, fields joined with `, `) | `train_lora.py:240-244` |
@@ -212,29 +200,138 @@ A run passes when:
   and `ravi_cfg_hash`.
 - You have listened to the demos: step 201 should not be noise or silence.
 
-## 6. Adapter loads in inference (post-trained `medium`, which is the serving target, and `medium-base`)
+## 6. Inference check (`ravi.eval.sa3_infer`)
+
+Load the adapter in inference with `ravi.eval.sa3_infer`: generate from text, then inpaint
+one interior section of a val track. The default model is the post-trained `medium`
+(8 steps, cfg 1.0), which is the serving target. The LoRA was trained on `medium-base`
+(upstream: "LoRAs are trained on the base checkpoint ... can be applied to the post-trained
+model", `docs/guides/model-overview.md:129`). Use `--model medium-base` for the base model
+(50 steps, cfg 7 by default).
+
+Inpainting needs a full-length val track and its human labels in the common structure
+schema. The arm's `val/` WAVs are cropped to the 47 s window, so they will not do. On the
+Mac, pick the first val track that has an interior verse/bridge/chorus section:
 
 ```bash
-PROMPT="$(cat "$(ls ~/ravi/data/B_smoke/*.txt | head -1)")"
-SRC="$(ls ~/ravi/data/B_smoke/*.wav | head -1)"
-RUN=(docker run --rm --gpus all --network host -e HF_TOKEN -v ~/ravi/hf_home:/opt/hf_home
-     -v ~/ravi/smoke:/smoke -v ~/ravi/data/B_smoke:/data:ro --entrypoint stable-audio "$IMG")
-"${RUN[@]}" --model medium --lora-ckpt-path /smoke/model/adapter.safetensors -p "$PROMPT" \
-    --duration 30 --seed 1 -o /smoke/gen_medium_lora.wav
-"${RUN[@]}" --model medium --lora-ckpt-path /smoke/model/adapter.safetensors --lora-strength 0 \
-    -p "$PROMPT" --duration 30 --seed 1 -o /smoke/gen_medium_lora0.wav
-"${RUN[@]}" --model medium-base --lora-ckpt-path /smoke/model/adapter.safetensors -p "$PROMPT" \
-    --duration 30 --steps 50 --cfg-scale 7 --seed 1 -o /smoke/gen_base_lora.wav
-# inpainting with the adapter: regenerate 15-25 s of a training clip
-"${RUN[@]}" --model medium --lora-ckpt-path /smoke/model/adapter.safetensors -p "$PROMPT" \
-    --inpaint-audio "/data/$(basename "$SRC")" --inpaint-start 15 --inpaint-end 25 \
-    --duration 46.9 --seed 1 -o /smoke/inpaint_medium_lora.wav
+.venv/bin/python - <<'EOF'
+import json, shutil
+from pathlib import Path
+import pandas as pd, soundfile as sf
+from ravi.eval.masks import section_masks
+from ravi.structure import schema
+from ravi.structure.labels import parse_audacity_labels
+
+LABELS = Path("~/Downloads/labels").expanduser()          # the make_arms --labels-dir
+m = pd.read_parquet("manifests/tracks.parquet").set_index("track_id")
+out = Path("prepared/val_full"); out.mkdir(parents=True, exist_ok=True)
+for tid in json.load(open("manifests/splits.json"))["val"]:
+    r = m.loc[tid]
+    wav = Path("prepared/44100") / f"{tid}.wav"
+    if not r.has_labels or not wav.exists():
+        continue
+    dur = sf.info(str(wav)).frames / 44100
+    segs = parse_audacity_labels(LABELS / Path(r.labels_path).name, dur)
+    masks = section_masks(segs, dur)                       # pad 1 s, min 4 s, not first/last
+    if not masks:
+        continue
+    schema.save(schema.from_human(segs, tid, duration=dur), out / f"{tid}.json")
+    shutil.copy2(wav, out / f"{tid}.wav")
+    sel = {"track_id": tid, "section_index": masks[0].index, "label": masks[0].label,
+           "mask": [masks[0].start, masks[0].end]}
+    (out / "selected.json").write_text(json.dumps(sel) + "\n"); print(sel)
+    break
+EOF
+rsync -a prepared/val_full/ ubuntu@$IP:~/ravi/data/val_full/
 ```
 
-Expected: each command prints `Loading LoRA 0 from /smoke/model/adapter.safetensors` and
-`Saved: /smoke/...wav`. The strength-0 file should differ from the strength-1 file, and
-outside 15–25 s the inpaint output should match the source apart from VAE round-trip error.
-This is only a load-and-run check. The inpainting go/no-go is Tier 0 (Phase 2.3).
+On the box (track ids contain spaces, so keep the quotes). The `ravi` bind mount lets an
+image built before `ravi/eval/` existed run the current code:
+
+```bash
+export HF_TOKEN=$(aws ssm get-parameter --region us-east-1 --name /uaudio/hf_token \
+  --with-decryption --query Parameter.Value --output text)
+mkdir -p ~/ravi/smoke/infer
+RUN=(docker run --rm --gpus all --network host -e HF_TOKEN
+     -v ~/brain-paper/ravi:/opt/ml/code/ravi:ro
+     -v ~/ravi/smoke/model:/adapter:ro
+     -v ~/ravi/data:/data:ro
+     -v ~/ravi/hf_home:/opt/hf_home
+     -v ~/ravi/smoke/infer:/out
+     --entrypoint python ravi-sa3-train:dev -m ravi.eval.sa3_infer)
+
+# (a) two val captions, without and with the LoRA
+find ~/ravi/data/arms/B/val -name '*.txt' ! -name filelist.txt | sort | head -2 \
+  | while read -r f; do cat "$f"; echo; done > ~/ravi/smoke/infer/prompts.txt
+"${RUN[@]}" generate --prompt-file /out/prompts.txt --duration 30 --seed 1 --out /out/gen/nolora
+"${RUN[@]}" generate --lora /adapter/adapter.safetensors --lora-strength 1.0 \
+    --prompt-file /out/prompts.txt --duration 30 --seed 1 --out /out/gen/lora
+# optional, the training base model:
+"${RUN[@]}" generate --model medium-base --lora /adapter/adapter.safetensors \
+    --prompt-file /out/prompts.txt --duration 30 --seed 1 --out /out/gen/base_lora
+
+# (b) inpaint one interior section of the val track, without the LoRA and at strength 0 / 0.5 / 1.0
+SEL=~/ravi/data/val_full/selected.json
+TID="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['track_id'])" $SEL)"
+IDX="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['section_index'])" $SEL)"
+PROMPT="$(cat ~/ravi/data/arms/B/val/"$TID".txt)"
+"${RUN[@]}" inpaint --audio "/data/val_full/$TID.wav" --segments "/data/val_full/$TID.json" \
+    --section-index "$IDX" --pad-s 1.0 --prompt "$PROMPT" --seed 1 --out /out/inpaint/nolora
+"${RUN[@]}" inpaint --lora /adapter/adapter.safetensors --lora-strength 0 0.5 1.0 \
+    --audio "/data/val_full/$TID.wav" --segments "/data/val_full/$TID.json" \
+    --section-index "$IDX" --pad-s 1.0 --prompt "$PROMPT" --seed 1 --out /out/inpaint/lora
+```
+
+Expected files:
+
+```
+~/ravi/smoke/infer/gen/{nolora,lora,base_lora}/  1_<slug>-<hash6>.wav + .json   (2 prompts each)
+~/ravi/smoke/infer/inpaint/nolora/               <track>_sec<i>_<label>_<start>-<end>_{raw,spliced,orig}.wav + .json
+~/ravi/smoke/infer/inpaint/lora/strength{0,0.5,1}/   the same four files per strength
+```
+
+Each run with the LoRA prints `Loading LoRA 0 from /adapter/adapter.safetensors`
+(`lora/loader.py:76`). Each sidecar JSON records the prompt as given and as rendered (`␞`
+becomes `, `), steps, cfg, seed, strength, the adapter's sha256, `lora_config` and `ravi_*`
+metadata, the SA3 commit and the GPU. Inpainting sidecars also record the section and the
+padded mask in track seconds, the context window (47 s by default, `--context-s`), the
+latent-frame region the model actually regenerated, and
+`raw_vs_source_outside_mask` (the VAE round-trip error). `_spliced.wav` is the source with
+only the mask taken from the model, using 50 ms fades inside the mask. The tool re-reads
+it from disk and fails if any sample outside the mask differs from the source.
+`_orig.wav` is the source context itself, the upper anchor.
+
+Checks:
+
+```bash
+docker run --rm -i -v ~/ravi/smoke/infer:/out --entrypoint python ravi-sa3-train:dev - <<'EOF'
+import glob, json, numpy as np, soundfile as sf
+def raw(d): return sorted(glob.glob(f"/out/inpaint/{d}/*_raw.wav"))[0]
+a = {d: sf.read(raw(d))[0] for d in ("nolora", "lora/strength0", "lora/strength0.5", "lora/strength1")}
+for d in a:
+    print(f"{d:18s} max|diff vs nolora| {np.abs(a[d] - a['nolora']).max():.3g}")
+for j in sorted(glob.glob("/out/inpaint/**/*.json", recursive=True)):
+    m = json.load(open(j))
+    print(j.split("/out/")[1], m["lora_strength"], m["spliced_outside_mask_bit_identical"],
+          "outside rms", round(m["raw_vs_source_outside_mask"]["rms"], 4))
+for d in ("nolora", "lora"):
+    g = sorted(glob.glob(f"/out/gen/{d}/*.wav"))
+    print(d, [round(float(np.sqrt(np.mean(sf.read(f)[0] ** 2))), 4) for f in g])
+EOF
+```
+
+A run passes when:
+
+- Strength 0 matches no LoRA. For DoRA-rows, strength 0 returns the base weight unchanged
+  (`lora/model.py:245-246`), so the difference is 0, or float noise if the kernels are not
+  deterministic. Strength 0.5 and 1.0 differ from no LoRA.
+- `spliced_outside_mask_bit_identical` is `true` everywhere, and the outside-mask RMS error is
+  small compared with the track level. A large value means the mask or context is misplaced.
+- None of the generated or inpainted files is silent or noise. Listen to the inpainted region
+  and its seams in `_spliced.wav`.
+
+This only checks that the adapter loads and runs. The inpainting go/no-go is Tier 0
+(Phase 2.3).
 
 ## 7. Optional: resume path
 
