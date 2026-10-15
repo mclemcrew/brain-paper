@@ -22,10 +22,23 @@ IDS = ["0001_copilot.mp3 Agent X NS", "0002_a", "0003_b", "0004_c"]
 
 def test_prompt_exact_text():
     assert ac.build_prompt(15) == (
-        "Caption this instrumental music in at most 15 words: genre, mood, main instruments, "
-        "tempo feel. Instrumental, no lyrics, no BPM numbers. One line."
+        "Describe this piece of instrumental music in one sentence of at most 15 words, "
+        "covering its genre, mood, main instruments and how fast it feels."
+    )
+    assert ac.build_prompt(15, "alt") == (
+        "What does this instrumental track sound like? Answer in one sentence of at most 15 words, "
+        "naming its genre, mood, main instruments and how fast it feels."
     )
     assert "at most 8 words" in ac.build_prompt(8)
+    for v in ac.PROMPTS:  # nothing negated left to parrot
+        assert not any(w in ac.build_prompt(15, v).lower() for w in ("no lyrics", "bpm", " not ", "no "))
+
+
+def test_prompt_sha_changes_with_wording_and_cap(monkeypatch):
+    a = ac.prompt_sha(15)
+    assert a == ac.prompt_sha(15) and a != ac.prompt_sha(12)
+    monkeypatch.setitem(ac.PROMPTS, "alt", "Describe it in {n} words.")
+    assert ac.prompt_sha(15) != a
     with pytest.raises(ValueError):
         ac.build_prompt(0)
 
@@ -75,9 +88,10 @@ def test_word_cap_cuts_at_last_comma_boundary():
     raw = ("Driving rock instrumental featuring distorted electric guitars, pounding drums, "
            "bass and an anthemic uplifting energetic mood throughout.")
     r = ac.postprocess(raw, 15)
-    # 17 words; longest prefix <= 15 ending at a boundary is before "and" (10 words)
-    assert r.caption == "driving rock instrumental featuring distorted electric guitars, pounding drums, bass"
-    assert r.truncated and r.n_words == 10 and r.n_words_before_cap == 17
+    # 17 words; the last comma that keeps >= 8 words is after "drums," (9 words); a comma beats
+    # the later "bass and" word boundary
+    assert r.caption == "driving rock instrumental featuring distorted electric guitars, pounding drums"
+    assert r.truncated and r.n_words == 9 and r.n_words_before_cap == 17
 
 
 def test_word_cap_cuts_before_conjunction():
@@ -206,7 +220,9 @@ def test_run_writes_schema_and_prompt(corpus: Path):
     recs = _records(corpus / "captions" / "midasheng.jsonl")
     assert [r["track_id"] for r in recs] == IDS[:2]
     assert set(recs[0]) == {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s",
-                            "audio_source", "audio_dir", "split"}
+                            "audio_source", "audio_dir", "split", "prompt_variant", "echo_retry",
+                            "echo_reason", "raw_primary"}
+    assert recs[0]["prompt_variant"] == "primary" and recs[0]["echo_retry"] is False
     assert recs[0]["audio_source"] == "prepared" and recs[0]["split"] is None
     assert recs[0]["audio_dir"] == str(corpus / "prepared" / "44100")
     assert recs[0]["caption"] == "upbeat funk with slap bass, 1 s"
@@ -294,12 +310,15 @@ def test_batch_failure_falls_back_to_single_items(corpus: Path):
 def test_empty_caption_is_a_failure(corpus: Path):
     class Empty(FakeBackend):
         def generate(self, audios, prompt):
+            self.calls.append((len(audios), prompt))
             return ['""' for _ in audios]
 
-    s = ac.run(_cfg(corpus, limit=1), backend=Empty())
+    be = Empty()
+    s = ac.run(_cfg(corpus, limit=1), backend=be)
     assert s["failed"] == 1 and not (corpus / "captions" / "midasheng.jsonl").exists()
+    assert [p for _, p in be.calls] == [ac.build_prompt(15), ac.build_prompt(15, "alt")]
     f = _records(corpus / "captions" / "_failures.jsonl")[0]
-    assert f["stage"] == "postprocess" and f["raw"] == '""'
+    assert f["stage"] == "echo" and f["raw"] == '""' and "empty" in f["error"]
 
 
 def test_track_id_selection_and_unknown(corpus: Path):
@@ -449,3 +468,130 @@ def test_cli_audio_dir_and_split(corpus: Path, monkeypatch):
     assert cfg.split == ["train", "val"] and cfg.splits_path == Path("manifests/splits.json")
     with pytest.raises(SystemExit):
         ac.main(["--out", str(corpus / "c.jsonl")])  # neither --prepared-root nor --audio-dir
+
+
+# ------------------------------------------------------------------ echo detection + retry
+
+PILOT_ECHO = "Instrumental, no lyrics, no BPM numbers."
+
+
+@pytest.mark.parametrize(
+    "caption, reason",
+    [
+        (PILOT_ECHO, "substring"),  # the v1 prompt's constraint clause, verbatim
+        ("instrumental, no lyrics, no bpm numbers", "substring"),
+        ("genre, mood, main instruments and how fast it feels", "substring"),
+        ("covering its genre and mood and main instruments", "overlap"),
+        ("instrumental music, genre and mood", "overlap"),
+        ("lo-fi beat", "few_content_words"),
+        ("calm piano music", "few_content_words"),
+        ("", "empty"),
+    ],
+)
+def test_is_echo_flags(caption, reason):
+    assert ac.is_echo(ac.postprocess(caption, 15).caption, ac.echo_prompts(15)) == reason
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        "upbeat electronic track with punchy drums and bright synths",
+        "warm jazz trio, brushed drums, walking bass, relaxed swing",
+        "calm acoustic guitar with soft piano and a steady drum beat",
+        "fast energetic rock with distorted guitars and a driving mood",  # 'mood' overlaps, 1/7
+    ],
+)
+def test_is_echo_passes_real_captions(caption):
+    assert ac.is_echo(caption, ac.echo_prompts(15)) is None
+
+
+class EchoBackend(FakeBackend):
+    """Echoes on the primary prompt for clips whose length (in s) is in ``echo_primary``; on the
+    alt prompt for those in ``echo_alt``."""
+
+    def __init__(self, echo_primary=(), echo_alt=()):
+        super().__init__()
+        self.echo_primary, self.echo_alt = set(echo_primary), set(echo_alt)
+
+    def generate(self, audios, prompt):
+        self.calls.append((len(audios), prompt))
+        bad = self.echo_alt if "What does" in prompt else self.echo_primary
+        secs = [a.shape[0] // 16000 for a in audios]
+        return [PILOT_ECHO if n in bad else f"Mellow funk with slap bass and keys, {n} s" for n in secs]
+
+
+def test_echo_retry_with_alt_prompt(corpus: Path):
+    be = EchoBackend(echo_primary={1, 3})
+    s = ac.run(_cfg(corpus, batch_size=4), backend=be)
+    assert s == {"selected": 4, "skipped": 0, "ok": 4, "failed": 0}
+    # one primary batch of 4, then one alt batch with only the two echoed clips
+    assert [(n, p) for n, p in be.calls] == [(4, ac.build_prompt(15)), (2, ac.build_prompt(15, "alt"))]
+    recs = {r["track_id"]: r for r in _records(corpus / "captions" / "midasheng.jsonl")}
+    assert list(recs) == IDS  # manifest order kept
+    r0 = recs[IDS[0]]
+    assert r0["prompt_variant"] == "alt" and r0["echo_retry"] is True
+    assert r0["echo_reason"] == "substring" and r0["raw_primary"] == PILOT_ECHO
+    assert r0["caption"] == "mellow funk with slap bass and keys, 1 s"
+    r1 = recs[IDS[1]]
+    assert r1["prompt_variant"] == "primary" and r1["echo_retry"] is False and r1["raw_primary"] is None
+
+
+def test_echo_twice_is_a_failure_not_a_caption(corpus: Path):
+    be = EchoBackend(echo_primary={1}, echo_alt={1})
+    s = ac.run(_cfg(corpus, limit=2), backend=be)
+    assert s["ok"] == 1 and s["failed"] == 1
+    assert [r["track_id"] for r in _records(corpus / "captions" / "midasheng.jsonl")] == [IDS[1]]
+    f = _records(corpus / "captions" / "_failures.jsonl")[0]
+    assert f["track_id"] == IDS[0] and f["stage"] == "echo"
+    assert f["raw"] == PILOT_ECHO and f["raw_primary"] == PILOT_ECHO
+    # --resume retries it (with both prompts again)
+    be = EchoBackend()
+    assert ac.run(_cfg(corpus, limit=2, resume=True), backend=be)["ok"] == 1
+
+
+def test_resume_refuses_old_prompt_records_and_meta(corpus: Path):
+    out = corpus / "captions" / "midasheng.jsonl"
+    out.parent.mkdir(parents=True)
+    out.write_text(json.dumps({"track_id": IDS[0], "caption": "x", "model": ac.MIDASHENG_ID}) + "\n")
+    with pytest.raises(ValueError, match="older prompt"):
+        ac.run(_cfg(corpus, resume=True), backend=FakeBackend())
+    out.unlink()
+    ac.run(_cfg(corpus, limit=1), backend=FakeBackend())
+    meta_path = corpus / "captions" / "midasheng.jsonl.meta.json"
+    meta = json.loads(meta_path.read_text())
+    assert meta["prompt_version"] == 2 and meta["prompts"]["alt"] == ac.build_prompt(15, "alt")
+    meta["prompt_sha"] = "0123456789abcdef"  # a run with other wordings
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="prompt_sha"):
+        ac.run(_cfg(corpus, resume=True), backend=FakeBackend())
+
+
+# ------------------------------------------------------------------ clause trimming (pilot cases)
+
+
+def test_trim_pilot_0003_cuts_at_comma_not_mid_clause():
+    raw = ("A gentle acoustic guitar melody with soft piano and a steady drum beat, "
+           "creating a calm and peaceful atmosphere.")
+    r = ac.postprocess(raw, 15)
+    assert r.caption == "a gentle acoustic guitar melody with soft piano and a steady drum beat"
+    assert r.n_words == 13 and not r.caption.endswith("calm")
+
+
+def test_trim_prefers_comma_over_later_and():
+    words = "w1 w2 w3 w4 w5 w6 w7 w8 w9, w10 w11 w12 w13 w14 and w16 w17 w18"
+    assert ac.truncate_words(words, 15) == ("w1 w2 w3 w4 w5 w6 w7 w8 w9", True)
+
+
+def test_trim_uses_and_when_no_comma():
+    words = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 and w13 w14 w15 w16 w17"
+    assert ac.truncate_words(words, 15) == ("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11", True)
+
+
+def test_trim_boundary_must_keep_8_words_else_hard_cut():
+    # comma after word 7 (< 8) does not count; no other boundary -> hard cut at 15
+    words = "w1 w2 w3 w4 w5 w6 w7, w8 w9 w10 w11 w12 w13 w14 w15 w16 w17"
+    text, cut = ac.truncate_words(words, 15)
+    assert cut and text.split()[-1] == "w15" and len(text.split()) == 15
+    # a comma after exactly word 8 is accepted
+    words = "w1 w2 w3 w4 w5 w6 w7 w8, w9 w10 w11 w12 w13 w14 w15 w16 w17"
+    assert ac.truncate_words(words, 15) == ("w1 w2 w3 w4 w5 w6 w7 w8", True)

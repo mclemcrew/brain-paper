@@ -118,12 +118,26 @@ Audio input constraints
 
 Decoding and post-processing
 ----------------------------
+Prompt (:data:`PROMPTS`, v2, stated positively; v1's "Instrumental, no lyrics, no BPM
+numbers." clause was parroted verbatim on 2 of 4 pilot clips)::
+
+    primary: Describe this piece of instrumental music in one sentence of at most {n} words,
+             covering its genre, mood, main instruments and how fast it feels.
+    alt:     What does this instrumental track sound like? Answer in one sentence of at most
+             {n} words, naming its genre, mood, main instruments and how fast it feels.
+
+Every track gets ``primary``. If the post-processed answer is an echo (:func:`is_echo`: a
+contiguous run of a prompt's words, >= 60% of its content words taken from a prompt, or fewer
+than 4 content words; checked against both wordings and v1) the track is asked once more with
+``alt``; a second echo is a failure (stage ``echo``, both raws logged), never a caption.
+
 Greedy (``do_sample=False``, ``num_beams=1``), ``max_new_tokens=48``. The raw text is
 kept in ``raw``; ``caption`` is :func:`postprocess` of it: first non-empty line, leading
 ``Caption:``-style labels and surrounding quotes removed, ``<digits> bpm`` phrases
 stripped (logged), trailing period removed, cut to ``--max-words`` at the last clause
-boundary (comma/semicolon/colon/dash, or before and/with/but/while/featuring/...) that
-keeps at least half the budget, else a hard cut with dangling function words dropped,
+boundary that keeps >= 8 words (half the cap if it is below 8): a comma/semicolon/colon/dash
+if there is one in range, else before and/with/but/while/featuring/...; a hard cut with
+dangling function words dropped only if neither exists,
 and the first letter lowercased (unless the first word is an all-caps acronym like EDM).
 
 Output
@@ -131,7 +145,8 @@ Output
 ``--out`` is JSONL, one record per captioned track, appended and fsynced line by line::
 
     {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s",
-     "audio_source", "audio_dir", "split"}
+     "audio_source", "audio_dir", "split",
+     "prompt_variant", "echo_retry", "echo_reason", "raw_primary"}
 
 ``model`` is the HF repo id, ``audio_seconds`` the length fed to the model (after any
 crop), ``audio_source`` ``prepared`` or ``audio_dir``, ``audio_dir`` the directory the WAV
@@ -139,7 +154,10 @@ was read from, ``split`` the track's split when ``--split`` is given, ``elapsed_
 wall time of load + inference + post-processing (a batch's time divided by its size; model
 loading excluded). Failures are appended to
 ``{out_dir}/_failures.jsonl`` (``--failures``) with stage and error; they are retried on
-the next ``--resume``. ``{out}.meta.json`` records model id, revision, prompt,
+the next ``--resume``. ``prompt_variant`` is ``primary`` or ``alt``; ``echo_retry`` says the
+primary answer was an echo (``echo_reason``, its text in ``raw_primary``).
+``{out}.meta.json`` records model id, revision, both prompt wordings and their
+``prompt_sha`` (compared on ``--resume``; records without ``prompt_variant`` are refused),
 decoding settings, ``audio_source`` / ``audio_dir`` (as given, ``{split}`` unexpanded), the
 splits captioned so far and ``audio_seconds`` per track; ``--resume`` refuses to continue a
 file made with different settings or a different audio source (records are checked too), so
@@ -173,10 +191,27 @@ import numpy as np
 
 log = logging.getLogger("ravi.captions.autocaption")
 
-PROMPT_TEMPLATE = (
+#: Prompt wordings. v1 ("Caption this instrumental music in at most {n} words: genre, mood,
+#: main instruments, tempo feel. Instrumental, no lyrics, no BPM numbers. One line.") made
+#: MiDashengLM parrot its negated constraint clause on 2 of 4 pilot clips, so v2 states the task
+#: positively. "alt" is used once for a track whose "primary" answer is an echo (:func:`is_echo`).
+PROMPTS = {
+    "primary": (
+        "Describe this piece of instrumental music in one sentence of at most {n} words, "
+        "covering its genre, mood, main instruments and how fast it feels."
+    ),
+    "alt": (
+        "What does this instrumental track sound like? Answer in one sentence of at most {n} words, "
+        "naming its genre, mood, main instruments and how fast it feels."
+    ),
+}
+PROMPT_VERSION = 2
+#: Earlier prompts: an answer that parrots one of these is an echo too.
+LEGACY_PROMPTS = (
     "Caption this instrumental music in at most {n} words: genre, mood, main instruments, "
-    "tempo feel. Instrumental, no lyrics, no BPM numbers. One line."
+    "tempo feel. Instrumental, no lyrics, no BPM numbers. One line.",
 )
+PROMPT_TEMPLATE = PROMPTS["primary"]
 DEFAULT_MAX_WORDS = 15
 MAX_NEW_TOKENS = 48
 
@@ -193,10 +228,64 @@ QWEN_SYSTEM_PROMPT = (
 )
 
 
-def build_prompt(max_words: int = DEFAULT_MAX_WORDS) -> str:
+def build_prompt(max_words: int = DEFAULT_MAX_WORDS, variant: str = "primary") -> str:
     if max_words < 1:
         raise ValueError(f"max_words must be >= 1, got {max_words}")
-    return PROMPT_TEMPLATE.format(n=max_words)
+    return PROMPTS[variant].format(n=max_words)
+
+
+def prompt_sha(max_words: int) -> str:
+    """Hash of every prompt wording a run may use (+ PROMPT_VERSION); --resume compares it."""
+    import hashlib
+
+    blob = json.dumps({"version": PROMPT_VERSION, "prompts": {k: build_prompt(max_words, k) for k in PROMPTS}},
+                      sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+# --------------------------------------------------------------------------- echo detection
+
+#: Not content: function words plus generic nouns every caption or prompt may contain.
+_NON_CONTENT = frozenset(
+    "a an the and or but nor of in on at to for by from with into over as is are be it its this that "
+    "these those no not one some very most at least than how what does do sound sounds like "
+    "music musical track piece song tune audio clip recording instrumental".split()
+)
+ECHO_OVERLAP = 0.6
+ECHO_MIN_CONTENT_WORDS = 4
+
+
+def _norm_words(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
+
+
+def is_echo(caption: str, prompts: Sequence[str]) -> str | None:
+    """Why ``caption`` is a prompt echo (or too thin to use), else None.
+
+    * ``empty``;
+    * ``substring``: its normalised words are a contiguous run of a prompt's words;
+    * ``overlap``: >= 60% of its content words occur in one prompt;
+    * ``few_content_words``: fewer than 4 content words (``_NON_CONTENT`` excluded).
+    """
+    words = _norm_words(caption)
+    if not words:
+        return "empty"
+    cap = " " + " ".join(words) + " "
+    content = [w for w in words if w not in _NON_CONTENT]
+    for p in prompts:
+        pw = _norm_words(p)
+        if cap in " " + " ".join(pw) + " ":
+            return "substring"
+        pset = set(pw)
+        if content and sum(w in pset for w in content) / len(content) >= ECHO_OVERLAP:
+            return "overlap"
+    if len(content) < ECHO_MIN_CONTENT_WORDS:
+        return "few_content_words"
+    return None
+
+
+def echo_prompts(max_words: int) -> list[str]:
+    return [build_prompt(max_words, k) for k in PROMPTS] + [p.format(n=max_words) for p in LEGACY_PROMPTS]
 
 
 # --------------------------------------------------------------------------- post-processing
@@ -211,7 +300,9 @@ _BPM_RE = re.compile(
     r"\s*-?\s*(?:bpm|b\.p\.m\.?|beats\s+per\s+minute)\b",
     re.I,
 )
-#: A clause may start before these words, so a cut just before them reads as complete.
+#: Word-cap cuts keep at least this many words when a boundary allows it (else a hard cut).
+MIN_CLAUSE_WORDS = 8
+#: A clause may start before these words (second choice after punctuation boundaries).
 _CLAUSE_STARTERS = frozenset(
     "and with but while featuring over plus as then into against under alongside "
     "backed driven layered evoking creating building giving".split()
@@ -251,22 +342,32 @@ def _tidy(s: str) -> str:
     return s.strip().strip(",;:").strip()
 
 
-def _ends_clause(words: Sequence[str], i: int) -> bool:
-    """True if a cut after ``words[:i]`` falls on a clause boundary (needs ``i < len(words)``)."""
+def _punct_boundary(words: Sequence[str], i: int) -> bool:
+    """A cut after ``words[:i]`` falls on , ; : or a dash (needs ``i < len(words)``)."""
     last, nxt = words[i - 1], words[i]
-    return (
-        last[-1] in ",;:" or last[-1] in "–—" or nxt in _DASHES
-        or nxt.lower().strip(",;:") in _CLAUSE_STARTERS
-    )
+    return last[-1] in ",;:" or last[-1] in "–—" or nxt in _DASHES
+
+
+def _word_boundary(words: Sequence[str], i: int) -> bool:
+    """A cut after ``words[:i]`` falls before 'and' / 'with' / ... (needs ``i < len(words)``)."""
+    return words[i].lower().strip(",;:") in _CLAUSE_STARTERS
 
 
 def truncate_words(text: str, max_words: int) -> tuple[str, bool]:
-    """Cap ``text`` at ``max_words`` whitespace-separated words, preferring a clause boundary."""
+    """Cap ``text`` at ``max_words`` words, cutting at the last clause boundary that keeps
+    >= ``MIN_CLAUSE_WORDS`` (8; half the cap if the cap is below 8): a comma/semicolon/colon/dash
+    if there is one, else before and/with/... A hard cut (dangling function words dropped) only
+    when no boundary exists in that range."""
     words = text.split()
     if len(words) <= max_words:
         return text, False
-    min_keep = max(1, math.ceil(max_words / 2))
-    cut = next((i for i in range(max_words, min_keep - 1, -1) if _ends_clause(words, i)), None)
+    min_keep = MIN_CLAUSE_WORDS if max_words >= MIN_CLAUSE_WORDS else max(1, math.ceil(max_words / 2))
+    span = range(max_words, min_keep - 1, -1)
+    # Punctuation first: "calm and peaceful" must not be split at "and" when a comma
+    # earlier in the window ends a clause.
+    cut = next((i for i in span if _punct_boundary(words, i)), None)
+    if cut is None:
+        cut = next((i for i in span if _word_boundary(words, i)), None)
     if cut is None:
         cut = max_words
         while cut > 1 and words[cut - 1].lower().strip(",;:") in _DANGLING:
@@ -541,7 +642,7 @@ def append_jsonl(path: Path, rec: dict) -> None:
 
 #: Keys of the meta sidecar that must match for --resume to continue a file.
 META_KEYS = (
-    "model", "revision", "prompt", "max_words", "max_new_tokens", "max_audio_seconds", "sr",
+    "model", "revision", "prompt_sha", "max_words", "max_new_tokens", "max_audio_seconds", "sr",
     "audio_source", "audio_dir",
 )
 #: Values assumed for keys missing from a meta file written before they existed.
@@ -557,6 +658,10 @@ def run_meta(
         "model_key": backend.name,
         "revision": backend.revision,
         "prompt": prompt,
+        "prompt_version": PROMPT_VERSION,
+        "prompt_sha": prompt_sha(max_words),
+        "prompts": {k: build_prompt(max_words, k) for k in PROMPTS},
+        "echo_rule": {"overlap": ECHO_OVERLAP, "min_content_words": ECHO_MIN_CONTENT_WORDS, "retries": 1},
         "max_words": max_words,
         "max_new_tokens": MAX_NEW_TOKENS,
         "decoding": "greedy",
@@ -668,7 +773,9 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
         raise ValueError("--batch-size must be >= 1")
     if cfg.limit is not None and cfg.limit < 0:
         raise ValueError("--limit must be >= 0")
-    prompt = build_prompt(cfg.max_words)
+    prompt = build_prompt(cfg.max_words, "primary")
+    alt_prompt = build_prompt(cfg.max_words, "alt")
+    echo_ps = echo_prompts(cfg.max_words)
     out = cfg.out
     failures = cfg.failures or out.parent / "_failures.jsonl"
     meta_path = out.with_name(out.name + ".meta.json")
@@ -701,7 +808,7 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
 
     # Resume checks need only the spec, so do them before the (slow) model load.
     expect = {
-        "model": spec.hf_id, "revision": cfg.revision or spec.revision, "prompt": prompt,
+        "model": spec.hf_id, "revision": cfg.revision or spec.revision, "prompt_sha": prompt_sha(cfg.max_words),
         "max_words": cfg.max_words, "max_new_tokens": MAX_NEW_TOKENS,
         "max_audio_seconds": max_audio_s, "sr": cfg.sr,
         "audio_source": audio_source, "audio_dir": audio_dir,
@@ -715,6 +822,9 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
         other = sorted({r.get("model") for r in recs} - {spec.hf_id})
         if other:
             raise ValueError(f"{out} holds captions from {other}, not {spec.hf_id}")
+        if any("prompt_variant" not in r for r in recs):
+            raise ValueError(f"{out} holds captions made with an older prompt (no prompt_variant); "
+                             "start a new file")
         sources = sorted({r.get("audio_source", "prepared") for r in recs} - {audio_source})
         if sources:
             raise ValueError(f"{out} holds captions of {sources} audio; this run reads {audio_source!r} "
@@ -741,16 +851,17 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
     meta = run_meta(backend, prompt, cfg.max_words, cfg.sr, max_audio_s, audio_source, audio_dir, splits_done)
     write_meta(meta_path, meta, out)
 
-    def fail(tid: str, stage: str, err: BaseException | str, raw: str | None = None) -> None:
+    def fail(tid: str, stage: str, err: BaseException | str, raw: str | None = None, **extra) -> None:
         summary["failed"] += 1
         rec = {"track_id": tid, "model": backend.hf_id, "stage": stage, "error": f"{type(err).__name__}: {err}"
                if isinstance(err, BaseException) else str(err), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         if raw is not None:
             rec["raw"] = raw
+        rec.update(extra)
         log.error("%s: %s failed: %s", tid, stage, rec["error"])
         append_jsonl(failures, rec)
 
-    def generate(items: list[LoadedAudio]) -> list[tuple[LoadedAudio, str | None]]:
+    def generate(items: list[LoadedAudio], prompt: str) -> list[tuple[LoadedAudio, str | None]]:
         try:
             raws = backend.generate([it.audio for it in items], prompt)
             if len(raws) != len(items):
@@ -761,7 +872,15 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
                 fail(items[0].track_id, "generate", e)
                 return [(items[0], None)]
             log.warning("batch of %d failed (%s: %s); retrying one by one", len(items), type(e).__name__, e)
-            return [r for it in items for r in generate([it])]
+            return [r for it in items for r in generate([it], prompt)]
+
+    def post(it: LoadedAudio, raw: str) -> PostResult:
+        pp = postprocess(raw, cfg.max_words)
+        if pp.bpm_stripped:
+            log.warning("%s: stripped BPM %s from %r", it.track_id, pp.bpm_stripped, raw)
+        if pp.truncated:
+            log.info("%s: %d words cut to %d", it.track_id, pp.n_words_before_cap, pp.n_words)
+        return pp
 
     for batch in _batches(pending, cfg.batch_size):
         t0 = time.perf_counter()
@@ -781,19 +900,35 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
             loaded.append(LoadedAudio(tid, y, src_s, fed_s))
         if not loaded:
             continue
-        results = generate(loaded)
-        per_item = (time.perf_counter() - t0) / len(loaded)
-        for it, raw in results:
+        # (item, raw, post, prompt_variant, echo reason of the primary answer, primary raw)
+        accepted: list[tuple[LoadedAudio, str, PostResult, str, str | None, str | None]] = []
+        retry: list[tuple[LoadedAudio, str, str]] = []
+        for it, raw in generate(loaded, prompt):
             if raw is None:
                 continue
-            pp = postprocess(raw, cfg.max_words)
-            if pp.bpm_stripped:
-                log.warning("%s: stripped BPM %s from %r", it.track_id, pp.bpm_stripped, raw)
-            if pp.truncated:
-                log.info("%s: %d words cut to %d", it.track_id, pp.n_words_before_cap, pp.n_words)
-            if not pp.caption:
-                fail(it.track_id, "postprocess", "empty caption", raw=raw)
-                continue
+            pp = post(it, raw)
+            reason = is_echo(pp.caption, echo_ps)
+            if reason is None:
+                accepted.append((it, raw, pp, "primary", None, None))
+            else:
+                log.warning("%s: primary answer is an echo (%s): %r; retrying with the alt prompt", it.track_id,
+                            reason, raw)
+                retry.append((it, raw, reason))
+        if retry:
+            first = {it.track_id: (raw, reason) for it, raw, reason in retry}
+            for it, raw in generate([it for it, _, _ in retry], alt_prompt):
+                raw1, reason1 = first[it.track_id]
+                if raw is None:
+                    continue
+                pp = post(it, raw)
+                reason2 = is_echo(pp.caption, echo_ps)
+                if reason2 is None:
+                    accepted.append((it, raw, pp, "alt", reason1, raw1))
+                else:
+                    fail(it.track_id, "echo", f"primary: {reason1}, alt: {reason2}", raw=raw, raw_primary=raw1)
+        per_item = (time.perf_counter() - t0) / len(loaded)
+        order = {it.track_id: i for i, it in enumerate(loaded)}
+        for it, raw, pp, variant, echo_reason, raw_primary in sorted(accepted, key=lambda a: order[a[0].track_id]):
             append_jsonl(out, {
                 "track_id": it.track_id,
                 "caption": pp.caption,
@@ -805,6 +940,10 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
                 "audio_source": audio_source,
                 "audio_dir": str(input_dir(it.track_id)),
                 "split": split_of.get(it.track_id) if split_of else None,
+                "prompt_variant": variant,
+                "echo_retry": variant != "primary",
+                "echo_reason": echo_reason,
+                "raw_primary": raw_primary,
             })
             summary["ok"] += 1
             log.info("%s: %s", it.track_id, pp.caption)

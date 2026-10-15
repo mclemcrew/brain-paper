@@ -106,11 +106,13 @@ Flags: `--model {midasheng,qwen-omni}`, `--limit N` (first N of the selection), 
 
 ```
 captions/midasheng.jsonl            {"track_id","caption","raw","model","n_words","audio_seconds","elapsed_s",
-                                     "audio_source","audio_dir","split"}
+                                     "audio_source","audio_dir","split",
+                                     "prompt_variant","echo_retry","echo_reason","raw_primary"}
 captions/midasheng.jsonl.meta.json  model id + revision, prompt, max_words, decoding, sr, audio_source,
                                     audio_dir (as given), splits so far, audio_seconds per track,
                                     transformers, RAVI_GIT_SHA
-captions/_failures.jsonl            {"track_id","model","stage","error","time"[,"raw"]}, stage = load | generate | postprocess
+captions/_failures.jsonl            {"track_id","model","stage","error","time"[,"raw","raw_primary"]},
+                                    stage = load | generate | echo
 ```
 
 * Append-only, fsynced per line. Without `--resume` an existing non-empty output is refused.
@@ -122,6 +124,10 @@ captions/_failures.jsonl            {"track_id","model","stage","error","time"[,
 * `caption` is post-processed (first line, no quotes / trailing period / `<n> bpm` phrases,
   <= `--max-words` cut at a clause boundary, first letter lowercased); `raw` is the decoded model
   output, verbatim. BPM removals and word-cap cuts are logged per track.
+* Prompt v2 (wording in `ravi/captions/autocaption.py`, `PROMPTS`) states the task positively.
+  An answer that echoes a prompt (substring, >= 60% prompt content words, or < 4 content words)
+  is retried once with the `alt` wording (`echo_retry: true`); a second echo is an `echo`
+  failure, not a caption.
 * `elapsed_s`: audio load + inference + post-processing per track (batch time / batch size),
   model load excluded.
 
