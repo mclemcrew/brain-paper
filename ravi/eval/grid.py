@@ -74,6 +74,12 @@ last). A condition with nothing left to do does not load a model; consecutive co
 the same ``(model, lora)`` share one loaded model (only the LoRA strength changes).
 ``--dry-run`` prints the plan, the counts (to do / done), missing inputs, one prompt per
 condition and a time estimate, and loads nothing.
+
+**Engines** (top-level ``engine:``): ``sa3`` (default, :mod:`ravi.eval.sa3_infer`, models
+``medium`` / ``medium-base``, ``lora`` = adapter ``.safetensors``) or ``acestep``
+(:mod:`ravi.eval.acestep_grid`, run inside ``ravi-acestep-train``; models ``turbo`` / ``base``,
+``lora`` = PEFT adapter directory). The ACE-Step engine presents SA3's 44.1 kHz geometry, so
+both engines produce sample-identical masks, contexts and stems for the same regions file.
 """
 
 from __future__ import annotations
@@ -161,6 +167,7 @@ class GridConfig:
     half: bool = True
     allow_cpu: bool = False
     source: str | None = None
+    engine: str = "sa3"
 
     @property
     def lower_name(self) -> str | None:
@@ -198,24 +205,56 @@ def _tasks(x: Any, where: str) -> tuple[str, ...]:
     return tuple(t for t in TASKS if t in ts)
 
 
-def make_condition(raw: Mapping[str, Any], defaults: Mapping[str, Any], global_tasks: tuple[str, ...]) -> Condition:
+ENGINES = ("sa3", "acestep")
+
+
+def engine_models(engine: str) -> dict[str, dict[str, Any]]:
+    """``{model: {"steps", "cfg", ...}}`` of an engine; the first key is its default model."""
+    if engine == "acestep":
+        from ravi.eval import acestep_grid
+
+        return acestep_grid.MODELS
+    return {m: si.MODEL_DEFAULTS[m] for m in si.MODELS}
+
+
+def lora_present(engine: str, path: str) -> bool:
+    if engine == "acestep":
+        from ravi.eval import acestep_grid
+
+        return acestep_grid.is_adapter_dir(path)
+    return Path(path).is_file()
+
+
+def lora_info(engine: str, path: str | None) -> dict | None:
+    if path is None:
+        return None
+    if engine == "acestep":
+        from ravi.eval import acestep_grid
+
+        return acestep_grid.adapter_info(path)
+    return si.adapter_info(path)
+
+
+def make_condition(raw: Mapping[str, Any], defaults: Mapping[str, Any], global_tasks: tuple[str, ...],
+                   engine: str = "sa3") -> Condition:
     d = {**dict(defaults), **dict(raw)}
+    models = engine_models(engine)
     unknown = set(d) - CONDITION_KEYS
     if unknown:
         raise SystemExit(f"condition {d.get('name')!r}: unknown keys {sorted(unknown)}")
     name = str(d.get("name") or "").strip()
     if not name or "/" in name or name.startswith((".", "_")) or name in RESERVED or "@" in name:
         raise SystemExit(f"bad condition name {name!r} (empty, '/', '@', leading '.'/'_', or reserved {RESERVED})")
-    model = d.get("model", "medium")
-    if model not in si.MODELS:
-        raise SystemExit(f"condition {name}: model must be one of {si.MODELS}")
+    model = d.get("model") or next(iter(models))
+    if model not in models:
+        raise SystemExit(f"condition {name}: {engine} model must be one of {tuple(models)}")
     lora = d.get("lora") or None
     strength = d.get("lora_strength")
     if lora is None and strength is not None:
         raise SystemExit(f"condition {name}: lora_strength needs a lora")
     if lora is not None:
         strength = 1.0 if strength is None else float(strength)
-    md = si.MODEL_DEFAULTS[model]
+    md = models[model]
     steps = int(md["steps"] if d.get("steps") is None else d["steps"])
     cfg = float(md["cfg"] if d.get("cfg") is None else d["cfg"])
     if steps < 1:
@@ -250,6 +289,9 @@ def resolve_config(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None =
         if not raw.get(k):
             raise SystemExit(f"config: {k!r} is required")
     gtasks = _tasks(ov.get("tasks", raw.get("tasks", TASKS)), "config")
+    engine = str(raw.get("engine") or "sa3")
+    if engine not in ENGINES:
+        raise SystemExit(f"config: engine must be one of {ENGINES}")
     defaults = dict(raw.get("defaults") or {})
     if "caption_root" in ov:
         defaults["caption_root"] = ov["caption_root"]
@@ -261,7 +303,7 @@ def resolve_config(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None =
         c = dict(c)
         if "caption_root" in ov:
             c["caption_root"] = ov["caption_root"]
-        conds.append(make_condition(c, defaults, gtasks))
+        conds.append(make_condition(c, defaults, gtasks, engine))
     names = [c.name for c in conds]
     if len(set(names)) != len(names):
         raise SystemExit(f"config: duplicate condition names {names}")
@@ -292,7 +334,7 @@ def resolve_config(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None =
         inpaint={**INPAINT_DEFAULTS, **dict(raw.get("inpaint") or {})}, generate=gen, anchors=anchors,
         geometry=geom, sections={**SECTIONS_DEFAULTS, **dict(raw.get("sections") or {})},
         device=ov.get("device", raw.get("device")), half=not ov.get("no_half", not raw.get("half", True)),
-        allow_cpu=bool(ov.get("allow_cpu", raw.get("allow_cpu", False))), source=source,
+        allow_cpu=bool(ov.get("allow_cpu", raw.get("allow_cpu", False))), source=source, engine=engine,
     )
 
 
@@ -707,6 +749,8 @@ def run_inpaint(engine: si.Engine, cond: Condition, job: Job, cfg: GridConfig, r
         **res["meta"],
         elapsed_s=round(elapsed, 3),
     )
+    if getattr(engine, "last_call", None) is not None:
+        meta["engine_call"] = engine.last_call
     si._write_mask_outputs(job.out_dir, job.stem, res, sr, meta, write_orig=True)
 
 
@@ -735,6 +779,8 @@ def run_generate(engine: si.Engine, cond: Condition, job: Job, cfg: GridConfig, 
         grid_seed=job.seed, duration=duration, n_samples=int(audio.shape[0]), seconds=audio.shape[0] / sr,
         peak=float(np.max(np.abs(audio))) if audio.size else 0.0, elapsed_s=round(elapsed, 3), file=wav.name,
     )
+    if getattr(engine, "last_call", None) is not None:
+        meta["engine_call"] = engine.last_call
     si.write_json(job.sidecar, meta)
     log(f"wrote {wav}")
 
@@ -894,7 +940,7 @@ def _missing_inputs(cfg: GridConfig, rs: RegionSet, jobs: Mapping[str, Sequence[
         if sp is None or not sp.is_file():
             miss["segments"].append(f"{tid}: {sp}")
     for c in cfg.conditions:
-        if c.lora and not Path(c.lora).is_file():
+        if c.lora and not lora_present(cfg.engine, c.lora):
             miss["lora"].append(f"{c.name}: {c.lora}")
         if c.prompt_source == "arm_caption" and c.caption_root:
             for tid in sorted({j.track_id for j in jobs.get(c.name, [])}):
@@ -978,6 +1024,10 @@ def dry_run(cfg: GridConfig, rs: RegionSet, jobs: Mapping[str, Sequence[Job]], e
 
 def default_engine_factory(cfg: GridConfig) -> EngineFactory:
     def factory(model: str, lora: str | None) -> si.Engine:
+        if cfg.engine == "acestep":
+            from ravi.eval.acestep_grid import AceGridEngine
+
+            return AceGridEngine.load(model, lora, device=cfg.device)  # type: ignore[return-value]
         return si.Engine.load(model, lora, device=cfg.device, half=cfg.half, allow_cpu=cfg.allow_cpu)
 
     return factory
@@ -991,9 +1041,9 @@ def run_grid(cfg: GridConfig, *, engine_factory: EngineFactory | None = None, dr
     if dry:
         return dry_run(cfg, rs, jobs, est_s)
     for c in cfg.conditions:
-        if c.lora and any(not j.done for j in jobs[c.name]) and not Path(c.lora).is_file():
-            raise SystemExit(f"condition {c.name}: lora {c.lora}: no such file")
-    if not si.hf_env()["HF_TOKEN_set"]:
+        if c.lora and any(not j.done for j in jobs[c.name]) and not lora_present(cfg.engine, c.lora):
+            raise SystemExit(f"condition {c.name}: lora {c.lora}: no such {cfg.engine} adapter")
+    if cfg.engine == "sa3" and not si.hf_env()["HF_TOKEN_set"]:
         log("WARNING: HF_TOKEN is not set; gated stabilityai/* downloads fail unless HF_HOME has the files")
     root = Path(cfg.out_root)
     root.mkdir(parents=True, exist_ok=True)
@@ -1040,7 +1090,7 @@ def run_grid(cfg: GridConfig, *, engine_factory: EngineFactory | None = None, dr
                 log(f"reusing the loaded {c.model} lora={c.lora}")
             if c.lora:
                 engine.set_lora_strength(float(c.lora_strength))
-            adapter = si.adapter_info(c.lora) if c.lora else None
+            adapter = lora_info(cfg.engine, c.lora)
             rec.update(model=c.model, lora=c.lora, lora_strength=c.lora_strength, steps=c.steps, cfg=c.cfg)
         donors = pair_lower_anchors([j.region for j in todo], rs.candidates, int(cfg.anchors.get("seed", 0))) \
             if c is None else {}

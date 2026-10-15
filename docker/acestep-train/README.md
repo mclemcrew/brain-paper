@@ -285,3 +285,23 @@ Things that differ from what one might assume:
 * For a no-LoRA control on a handler with an adapter, use `set_use_lora(False)`. `unload_lora()`
   at this commit restores the decoder with mismatched keys and leaves the adapter active
   (`lora/lifecycle.py:472-474` logs "Missing keys when restoring decoder").
+
+## Tier-1 runs and evaluation
+
+* **Data:** `~/ravi/acestep/data/{B,E}/{train,val}` on the GPU box, from
+  `ravi.captions.make_acestep_dataset --arm-dir /data/ravi-corpus/arms/{B,E} --split {train,val}`.
+  Each train split is 580 clips. Arm E has 528 lyrics files; the other 52 clips have no
+  `sections:` field.
+* **Configs:** `configs/acestep/{B,E}_tier1.yaml`. Same budget as SA3 tier 1: 6000 steps, which
+  becomes 42 epochs = 6090 steps, with checkpoints every 7 epochs (1015 steps).
+* **Queue:** `infra/acestep_tier1_queue.sh`, copied to `~/ravi/runs/`. It waits for the SA3 arm-D
+  run and an idle GPU, then trains B, then E. Results go to `~/ravi/runs/acestep_{B,E}_tier1/`,
+  logs to `~/ravi/logs/acestep_{B,E}_tier1.log` (`ACE_{B,E}_EXIT=`), and the queue prints
+  `ACE_TIER1_QUEUE_DONE` at the end.
+* **Wall time on the A10G,** from the smoke run (1.38 s per optimizer step at batch 1 × accum 4,
+  about 2 s per clip to preprocess): about 2.3 h of training plus about 0.3 h of preprocessing
+  per arm, so 5-6 h for both. Longer clips than the smoke's (median 33 s) would push this up.
+* **Evaluation:** `configs/eval/tier1_ace.yaml` runs `ravi.eval.grid` with `engine: acestep`
+  (`ravi.eval.acestep_grid`). It uses the same regions, seeds, contexts and prompts as the SA3
+  tier-1 grid and writes `/eval/tier1_ace`. The run is 3192 model calls; at 4-8 s per call that
+  is 3.5-7 h.

@@ -282,12 +282,29 @@ class AceStepEngine:
         import torch
 
         torch.manual_seed(seed)  # the source VAE encode samples from the global RNG (module docstring)
-        res = generate_music(self.h, None, params, cfg, save_dir=None)
+        return self._audio(generate_music(self.h, None, params, cfg, save_dir=None))
+
+    def text2music(self, *, caption, lyrics, duration, seed, steps, shift, guidance) -> np.ndarray:
+        """Plain text-to-music on the DiT (no LM: ``thinking`` and every CoT step off), with
+        the same per-call global seeding as :meth:`repaint`. ``[frames, 2]`` at 48 kHz."""
+        import torch
+        from acestep.inference import GenerationConfig, GenerationParams, generate_music
+
+        params = GenerationParams(
+            task_type="text2music", caption=caption, lyrics=lyrics, instrumental=True, duration=float(duration),
+            inference_steps=steps, shift=shift, guidance_scale=guidance, seed=seed, thinking=False,
+            use_cot_metas=False, use_cot_caption=False, use_cot_language=False, enable_normalization=False)
+        cfg = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed], audio_format="wav")
+        torch.manual_seed(seed)
+        return self._audio(generate_music(self.h, None, params, cfg, save_dir=None))
+
+    @staticmethod
+    def _audio(res: Any) -> np.ndarray:
         if not res.success or not res.audios:
-            raise SystemExit(f"generate_music failed: {res.error or res.status_message}")
+            raise RuntimeError(f"generate_music failed: {res.error or res.status_message}")
         a = res.audios[0]
         if int(a.get("sample_rate", SR)) != SR:
-            raise SystemExit(f"unexpected sample rate {a.get('sample_rate')}")
+            raise RuntimeError(f"unexpected sample rate {a.get('sample_rate')}")
         return np.asarray(a["tensor"].float().numpy().T, dtype=np.float32)
 
 
