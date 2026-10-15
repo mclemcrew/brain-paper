@@ -30,11 +30,24 @@ What a run does:
 Resume: upstream checkpoints hold only LoRA weights; ``on_save_checkpoint`` clears the
 optimizer state and step counter (``diffusion.py:634-641``), so Lightning cannot resume
 them. ``--lora_checkpoint`` (``train_lora.py:143-145, 362-366``) is a *weights-only warm
-start*: AdamW moments restart from zero and the step counter from 0. With
-``resume: auto`` this wrapper finds the newest ``{arm}_step{N}.safetensors`` (local
-checkpoint dir, then S3), trains ``steps - N`` more steps with seed ``seed + N`` and
-renames new checkpoints with the ``N`` offset. Upstream's LR is constant (no scheduler in
-``train_lora.py:155-166``), so the LR schedule is unaffected; the optimizer reset is not.
+start*: AdamW moments restart from zero and the step counter from 0.
+
+Checkpoints are named ``{arm}_s{seed}_h{hash6}_step{N:06d}.safetensors``; ``hash`` is the
+sha256 of :func:`identity_fields` (model, rank, alpha, adapter type, dropout, lr, steps,
+batch size, duration, include/exclude, data dir basename, caption_aug, inpaint mask
+probabilities). The full hash, arm, seed and step are also in the safetensors metadata
+(``ravi_*`` keys), and a resume refuses any file whose identity differs. Modes:
+
+* ``none`` (default off SageMaker): always train from scratch.
+* ``auto`` (default on SageMaker, for spot restarts): newest checkpoint of this identity,
+  the larger step of the local checkpoint dir and S3; trains ``steps - N`` more steps with
+  seed ``seed + N`` and renames new checkpoints with the ``N`` offset. A checkpoint that
+  already reached ``steps`` is an error, not a silent re-publish.
+* ``publish``: like ``auto`` but requires the checkpoint at ``steps`` and only publishes it.
+* a path / ``s3://`` URI: that checkpoint (identity still checked).
+
+Upstream's LR is constant (no scheduler in ``train_lora.py:155-166``), so the LR schedule
+is unaffected by a resume; the optimizer reset is not.
 """
 
 from __future__ import annotations
@@ -42,12 +55,15 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import dataclasses
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -97,8 +113,9 @@ DEFAULTS: dict[str, Any] = {
     "include": None,
     "exclude": None,  # extra patterns on top of the duration conditioner
     "svd_bases_path": None,
-    "resume": "auto",  # auto | none | <path or s3:// uri to a {arm}_step{N}.safetensors>
-    "resume_step": None,  # required when resume is a path without _step{N} in its name
+    # default: "auto" on SageMaker (spot restarts), "none" elsewhere.
+    # none | auto | publish | <path or s3:// uri of a {arm}_s{seed}_h{hash}_step{N}.safetensors>
+    "resume": "default",
     "s3_out": None,  # s3://bucket/prefix ; run files go to {s3_out}/{arm}/...
     "caption_aug": {},  # CaptionAugConfig fields
     "inpaint_mask_type_probabilities": None,  # None = upstream [0.1, 0.8, 0.1]
@@ -243,6 +260,13 @@ def resolve(cfg: dict) -> dict:
         cfg["exclude"] = [cfg["exclude"]]
 
     on_sm = Path(SM_HP_PATH).is_file() or "SM_TRAINING_ENV" in os.environ
+    mode = cfg["resume"]
+    if mode in (None, False) or str(mode).strip().lower() in ("none", "false", "off", "no", ""):
+        mode = "none"
+    elif str(mode).strip().lower() == "default":
+        # Off SageMaker a stale checkpoint dir on the box must not be picked up silently.
+        mode = "auto" if on_sm else "none"
+    cfg["resume"] = str(mode).strip()
     cfg["sa3_root"] = cfg["sa3_root"] or os.environ.get("SA3_ROOT", SA3_DEFAULT_ROOT)
     if not cfg["run_id"]:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -538,14 +562,15 @@ class S3Sink:
             self.errors.append(msg)
             return None
 
-    def latest_checkpoint(self, arm: str) -> tuple[int, str] | None:
+    def latest_checkpoint(self, run_prefix: str) -> tuple[int, str] | None:
+        """Newest ``{run_prefix}_step{N}.safetensors`` under ``{s3_out}/{arm}/checkpoints/``."""
         if not self.enabled:
             return None
         best = None
         paginator = self.client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=self.bucket, Prefix=f"{self.prefix}/checkpoints/"):
             for obj in page.get("Contents", []):
-                step = parse_ckpt_step(obj["Key"].rsplit("/", 1)[-1], arm)
+                step = parse_ckpt_step(obj["Key"].rsplit("/", 1)[-1], run_prefix)
                 if step is not None and (best is None or step > best[0]):
                     best = (step, f"s3://{self.bucket}/{obj['Key']}")
         return best
@@ -560,13 +585,61 @@ class S3Sink:
 # --------------------------------------------------------------------------- checkpoints
 
 
-def ckpt_name(arm: str, step: int) -> str:
-    return f"{arm}_step{step:06d}.safetensors"
+# Everything that makes two runs' checkpoints non-interchangeable. Seed and arm are in
+# the file name; these go into the hash. Steps is included: a 300-step and a 6000-step run
+# are different experiments even though both reach step 300.
+IDENTITY_KEYS = (
+    "model", "rank", "lora_alpha", "adapter_type", "dropout", "lr", "steps", "batch_size",
+    "duration", "include", "exclude", "data", "caption_aug", "inpaint_mask_type_probabilities",
+)
 
 
-def parse_ckpt_step(name: str, arm: str | None = None) -> int | None:
-    m = re.match(r"^(?P<arm>.+)_step(?P<step>\d+)\.safetensors$", name)
-    if not m or (arm is not None and m.group("arm") != str(arm)):
+def identity_fields(cfg: dict) -> dict:
+    data = cfg.get("data_dir") or cfg.get("encoded_dir")
+    alpha = cfg.get("lora_alpha")
+    return {
+        "model": cfg["model"],
+        "rank": int(cfg["rank"]),
+        "lora_alpha": float(alpha if alpha is not None else cfg["rank"]),  # upstream: None -> rank
+        "adapter_type": cfg["adapter_type"],
+        "dropout": float(cfg.get("dropout") or 0.0),
+        "lr": float(cfg["lr"]),
+        "steps": int(cfg["steps"]),
+        "batch_size": int(cfg["batch_size"]),
+        "duration": float(cfg["duration"]),
+        "include": sorted(map(str, cfg.get("include") or [])) or None,
+        "exclude": sorted(exclude_patterns(cfg)) or None,
+        "data": ("encoded:" if cfg.get("encoded_dir") and not cfg.get("data_dir") else "")
+        + Path(str(data).rstrip("/")).name,
+        "caption_aug": CaptionAugConfig.from_dict(cfg.get("caption_aug")).to_dict(),
+        "inpaint_mask_type_probabilities": (
+            [float(x) for x in cfg["inpaint_mask_type_probabilities"]]
+            if cfg.get("inpaint_mask_type_probabilities") is not None else None
+        ),
+    }
+
+
+def run_identity(cfg: dict) -> dict:
+    fields = identity_fields(cfg)
+    assert tuple(fields) == IDENTITY_KEYS
+    digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+    return {
+        "arm": str(cfg["arm"]),
+        "seed": int(cfg["seed"]),
+        "cfg_hash": digest,
+        "prefix": f"{cfg['arm']}_s{int(cfg['seed'])}_h{digest[:6]}",
+        "fields": fields,
+    }
+
+
+def ckpt_name(run_prefix: str, step: int, ext: str = "safetensors") -> str:
+    return f"{run_prefix}_step{step:06d}.{ext}"
+
+
+def parse_ckpt_step(name: str, run_prefix: str | None = None, ext: str = "safetensors") -> int | None:
+    """Step of ``{run_prefix}_step{N}.{ext}``; with run_prefix=None any prefix matches."""
+    m = re.match(rf"^(?P<prefix>.+)_step(?P<step>\d+)\.{re.escape(ext)}$", name)
+    if not m or (run_prefix is not None and m.group("prefix") != str(run_prefix)):
         return None
     return int(m.group("step"))
 
@@ -577,16 +650,87 @@ def lightning_step(path: Path) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def convert_ckpt(src: Path, dst: Path) -> None:
-    """Lightning .ckpt -> .safetensors with lora_config in the metadata (upstream helper)."""
+# safetensors layout: u64 little-endian header length, JSON header, raw tensor bytes.
+# Header offsets are relative to the data section, so the header can be rewritten
+# without touching (or loading) the tensors.
+def read_safetensors_metadata(path: str | Path) -> dict[str, str]:
+    with open(path, "rb") as f:
+        (n,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(n))
+    return dict(header.get("__metadata__") or {})
+
+
+def write_safetensors_metadata(src: str | Path, dst: str | Path, extra: dict[str, Any]) -> None:
+    with open(src, "rb") as f:
+        (n,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(n))
+        md = dict(header.get("__metadata__") or {})
+        md.update({k: v if isinstance(v, str) else json.dumps(v, sort_keys=True) for k, v in extra.items()})
+        header["__metadata__"] = md
+        blob = json.dumps(header, separators=(",", ":")).encode()
+        blob += b" " * (-len(blob) % 8)
+        with open(dst, "wb") as out:
+            out.write(struct.pack("<Q", len(blob)))
+            out.write(blob)
+            shutil.copyfileobj(f, out)
+
+
+def identity_metadata(identity: dict, step: int) -> dict[str, str]:
+    return {
+        "ravi_arm": identity["arm"],
+        "ravi_seed": str(identity["seed"]),
+        "ravi_cfg_hash": identity["cfg_hash"],
+        "ravi_step": str(step),
+        "ravi_identity": json.dumps(identity["fields"], sort_keys=True),
+    }
+
+
+def check_identity(path: str | Path, identity: dict) -> int:
+    """Refuse a checkpoint from a different run identity; return its step."""
+    md = read_safetensors_metadata(path)
+    if "ravi_cfg_hash" not in md:
+        raise ValueError(f"{path} has no ravi identity metadata; refusing to resume from it")
+    got = {"arm": md.get("ravi_arm"), "seed": md.get("ravi_seed"), "cfg_hash": md.get("ravi_cfg_hash")}
+    want = {"arm": identity["arm"], "seed": str(identity["seed"]), "cfg_hash": identity["cfg_hash"]}
+    if got != want:
+        diffs = {}
+        try:
+            saved = json.loads(md.get("ravi_identity", "{}"))
+            diffs = {k: (saved.get(k), v) for k, v in identity["fields"].items() if saved.get(k) != v}
+        except json.JSONDecodeError:
+            pass
+        raise ValueError(
+            f"{path} belongs to a different run (saved {got}, this run {want}); "
+            f"differing config (saved, this run): {diffs}"
+        )
+    return int(md["ravi_step"])
+
+
+def convert_ckpt(src: Path, dst: Path, metadata: dict[str, str], tmp_dir: Path) -> None:
+    """Lightning .ckpt -> .safetensors (upstream helper) + ravi identity metadata."""
     from stable_audio_3.models.lora.utils import convert_lora_ckpt_to_safetensors, load_lora_checkpoint
 
     _sd, lora_cfg = load_lora_checkpoint(str(src))
     if not lora_cfg:
         raise RuntimeError(f"{src} has no lora_config; not an upstream LoRA checkpoint")
-    tmp = dst.with_name(f".{dst.name}.partial")
-    convert_lora_ckpt_to_safetensors(str(src), str(tmp))
-    os.replace(tmp, dst)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    raw = tmp_dir / f".{dst.name}.raw.partial"
+    tmp = tmp_dir / f".{dst.name}.partial"
+    convert_lora_ckpt_to_safetensors(str(src), str(raw))
+    write_safetensors_metadata(raw, tmp, metadata)
+    raw.unlink()
+    publish_file(tmp, dst)
+
+
+def publish_file(tmp: Path, dst: Path) -> None:
+    """Move a finished temp file into place. Atomic when both are on one filesystem; across
+    bind mounts (``docker run -v``) rename fails with EXDEV and we copy instead, which is
+    only non-atomic on a destination nobody syncs mid-copy."""
+    try:
+        os.replace(tmp, dst)
+    except OSError:
+        shutil.copy2(tmp, dst)
+        tmp.unlink()
 
 
 class Syncer:
@@ -594,6 +738,8 @@ class Syncer:
 
     def __init__(self, cfg: dict, save_dir: Path, demo_dir: Path, step_offset: int, s3: S3Sink, meta: "RunMeta"):
         self.cfg = cfg
+        self.identity = cfg.get("_identity") or run_identity(cfg)
+        self.partial_dir = Path(cfg["work_dir"]) / "partial"
         self.save_dir = save_dir
         self.demo_dir = demo_dir
         self.offset = step_offset
@@ -623,9 +769,9 @@ class Syncer:
                 if local is None:
                     continue
                 step = self.offset + local
-                dst = self.ckpt_dir / ckpt_name(self.cfg["arm"], step)
+                dst = self.ckpt_dir / ckpt_name(self.identity["prefix"], step)
                 try:
-                    convert_ckpt(ckpt, dst)
+                    convert_ckpt(ckpt, dst, identity_metadata(self.identity, step), self.partial_dir)
                 except Exception as e:
                     if final:
                         raise
@@ -749,53 +895,87 @@ class RunMeta:
 # --------------------------------------------------------------------------- resume
 
 
-def find_resume(cfg: dict, s3: S3Sink, work_dir: Path) -> tuple[int, str | None, str | None]:
-    """Return (completed_steps, local checkpoint path, source description)."""
+@dataclasses.dataclass
+class ResumePlan:
+    offset: int = 0  # completed steps
+    checkpoint: str | None = None  # local path passed as --lora_checkpoint
+    source: str | None = None
+    action: str = "train"  # train | publish
+
+
+def local_checkpoints(ckpt_dir: Path, run_prefix: str) -> list[tuple[int, Path]]:
+    if not ckpt_dir.is_dir():
+        return []
+    out = []
+    for p in ckpt_dir.iterdir():
+        step = parse_ckpt_step(p.name, run_prefix)
+        if step is not None:
+            out.append((step, p))
+    return sorted(out)
+
+
+def find_resume(cfg: dict, s3: S3Sink, work_dir: Path) -> ResumePlan:
+    """Pick the checkpoint to warm-start from. Only checkpoints of this run identity
+    (arm, seed, config hash) are considered; ``auto`` takes the newest of local and S3."""
     mode = cfg["resume"]
-    arm = cfg["arm"]
-    if mode in (None, False, "none", "false"):
-        return 0, None, None
-    if mode == "auto":
-        local = []
-        ckpt_dir = Path(cfg["checkpoint_dir"])
-        if ckpt_dir.is_dir():
-            for p in ckpt_dir.iterdir():
-                s = parse_ckpt_step(p.name, arm)
-                if s is not None:
-                    local.append((s, p))
+    identity = cfg.get("_identity") or run_identity(cfg)
+    prefix = identity["prefix"]
+    ckpt_dir = Path(cfg["checkpoint_dir"])
+    if mode == "none":
+        return ResumePlan()
+
+    if mode in ("auto", "publish"):
+        cands: list[tuple[int, int, str]] = []  # (step, local-first tiebreak, source)
+        local = local_checkpoints(ckpt_dir, prefix)
         if local:
-            step, path = max(local)
-            return step, str(path), f"local:{path}"
-        remote = s3.latest_checkpoint(arm)
+            cands.append((local[-1][0], 1, str(local[-1][1])))
+        remote = s3.latest_checkpoint(prefix)
         if remote:
-            step, uri = remote
-            dest = s3.download(uri, Path(cfg["checkpoint_dir"]) / ckpt_name(arm, step))
-            return step, str(dest), uri
-        return 0, None, None
-    src = str(mode)
-    step = parse_ckpt_step(src.rsplit("/", 1)[-1])
-    if step is None and cfg["resume_step"] is None:
-        raise ValueError(f"cannot infer the step of {src}; set resume_step")
-    if step is None:
-        step = int(cfg["resume_step"])
-    if src.startswith("s3://"):
-        path = s3.download(src, work_dir / "resume" / src.rsplit("/", 1)[-1])
+            cands.append((remote[0], 0, remote[1]))
+        if not cands:
+            if mode == "publish":
+                raise FileNotFoundError(f"resume=publish but no {prefix}_step*.safetensors locally or on S3")
+            return ResumePlan()
+        step, _, src = max(cands)
+        if src.startswith("s3://"):
+            path = s3.download(src, ckpt_dir / ckpt_name(prefix, step))
+        else:
+            path = Path(src)
     else:
-        path = Path(src)
-        if not path.is_file():
-            raise FileNotFoundError(src)
-    return step, str(path), src
+        src = str(mode)
+        if src.startswith("s3://"):
+            path = s3.download(src, work_dir / "resume" / src.rsplit("/", 1)[-1])
+        else:
+            path = Path(src)
+            if not path.is_file():
+                raise FileNotFoundError(src)
+    step = check_identity(path, identity)
+    return _resume_action(cfg, mode, ResumePlan(step, str(path), src))
+
+
+def _resume_action(cfg: dict, mode: str, plan: ResumePlan) -> ResumePlan:
+    steps = cfg["steps"]
+    if plan.offset > steps:
+        raise ValueError(f"checkpoint {plan.source} is at step {plan.offset}, past steps={steps}")
+    if plan.offset == steps:
+        if mode != "publish":
+            raise ValueError(
+                f"{plan.source} already reached steps={steps}. Set resume=publish to re-publish it as "
+                "the final adapter, or resume=none to train again from scratch"
+            )
+        plan.action = "publish"
+    elif mode == "publish":
+        raise ValueError(f"resume=publish needs a checkpoint at step {steps}; newest is {plan.offset}")
+    if plan.offset % cfg["checkpoint_every"]:
+        raise ValueError(f"resume step {plan.offset} is not a multiple of checkpoint_every")
+    return plan
 
 
 def check_resume_compat(path: str, cfg: dict) -> None:
     """Refuse to warm-start from an adapter trained with a different LoRA layout."""
     if not str(path).endswith(".safetensors"):
         return
-    from safetensors import safe_open
-
-    with safe_open(str(path), framework="pt") as f:
-        meta = f.metadata() or {}
-    saved = json.loads(meta.get("lora_config", "{}"))
+    saved = json.loads(read_safetensors_metadata(path).get("lora_config", "{}"))
     want = {
         "rank": cfg["rank"],
         "adapter_type": cfg["adapter_type"],
@@ -821,6 +1001,7 @@ def _write_failure(msg: str) -> None:
 
 def run(cfg: dict, dry_run: bool = False) -> int:
     cfg = resolve(cfg)
+    identity = cfg["_identity"] = run_identity(cfg)
     work_dir = Path(cfg["work_dir"]) / str(cfg["run_id"])
     out_dir = Path(cfg["output_data_dir"])
     s3 = S3Sink(cfg["s3_out"], cfg["arm"], cfg["aws_region"]) if not dry_run else S3Sink(None, cfg["arm"], None)
@@ -828,11 +1009,10 @@ def run(cfg: dict, dry_run: bool = False) -> int:
     data_summary = scan_dataset(cfg)
     print(f"[ravi] data: {json.dumps(data_summary)}", flush=True)
 
-    offset, lora_ckpt, resume_src = (0, None, None) if dry_run else find_resume(cfg, s3, work_dir)
+    plan = ResumePlan() if dry_run else find_resume(cfg, s3, work_dir)
+    offset, lora_ckpt, resume_src = plan.offset, plan.checkpoint, plan.source
     if lora_ckpt:
         check_resume_compat(lora_ckpt, cfg)
-    if offset % cfg["checkpoint_every"]:
-        raise ValueError(f"resume step {offset} is not a multiple of checkpoint_every")
     remaining = cfg["steps"] - offset
     save_dir = work_dir / f"segment_from_{offset:06d}"
     demo_dir = save_dir / "demos"
@@ -840,13 +1020,14 @@ def run(cfg: dict, dry_run: bool = False) -> int:
     cmd = build_child_cmd(cfg, train_argv)
 
     if dry_run:
-        print(json.dumps({"train_lora_argv": train_argv, "child_cmd": cmd}, indent=2))
+        print(json.dumps({"identity": identity, "resume": cfg["resume"],
+                          "train_lora_argv": train_argv, "child_cmd": cmd}, indent=2))
         return 0
 
     for d in (save_dir, demo_dir, Path(cfg["checkpoint_dir"]), Path(cfg["model_dir"]), out_dir):
         d.mkdir(parents=True, exist_ok=True)
     meta = RunMeta(cfg, [out_dir / "run_meta.json", Path(cfg["model_dir"]) / "run_meta.json"])
-    prev_meta = Path(cfg["checkpoint_dir"]) / f"{cfg['arm']}_run_meta.json"
+    prev_meta = Path(cfg["checkpoint_dir"]) / f"{identity['prefix']}_run_meta.json"
     if offset and prev_meta.is_file():
         try:
             meta.data["loss_curve_prior"] = json.loads(prev_meta.read_text()).get("loss_curve", [])
@@ -855,7 +1036,10 @@ def run(cfg: dict, dry_run: bool = False) -> int:
     meta.paths.append(prev_meta)
     meta.data.update(
         data=data_summary,
-        resume={"completed_steps": offset, "from": resume_src, "mode": "weights-only warm start"} if offset else None,
+        identity={k: identity[k] for k in ("prefix", "cfg_hash", "fields")},
+        resume_mode=cfg["resume"],
+        resume={"completed_steps": offset, "from": resume_src, "action": plan.action,
+                "mode": "weights-only warm start"} if offset else None,
         train_lora_argv=train_argv,
         child_cmd=cmd,
         effective_seed=cfg["seed"] + offset,
@@ -876,10 +1060,8 @@ def run(cfg: dict, dry_run: bool = False) -> int:
     try:
         meta.data["env"] = check_environment(cfg)
         print(f"[ravi] env: {json.dumps(meta.data['env'])}", flush=True)
-        if remaining < 0:
-            raise ValueError(f"checkpoint at step {offset} is past steps={cfg['steps']}; refusing to publish it as final")
-        if remaining == 0:
-            print(f"[ravi] already trained {offset} >= {cfg['steps']} steps; publishing final adapter only", flush=True)
+        if plan.action == "publish":  # only reachable with resume=publish (see _resume_action)
+            print(f"[ravi] resume=publish: {lora_ckpt} is at step {offset}; publishing it as the final adapter", flush=True)
             final = Path(lora_ckpt)
             exit_code = 0
         else:
@@ -894,7 +1076,7 @@ def run(cfg: dict, dry_run: bool = False) -> int:
             exit_code = _run_child(cmd, child_env, demo_dir, out_dir / "train.log", cfg, save_dir, offset, s3, meta)
             if exit_code != 0:
                 raise RuntimeError(f"train_lora.py exited with code {exit_code}")
-            final = Path(cfg["checkpoint_dir"]) / ckpt_name(cfg["arm"], cfg["steps"])
+            final = Path(cfg["checkpoint_dir"]) / ckpt_name(identity["prefix"], cfg["steps"])
             if not final.is_file():
                 raise RuntimeError(f"training finished but {final} was not produced")
         shutil.copy2(final, Path(cfg["model_dir"]) / "adapter.safetensors")
