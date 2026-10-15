@@ -11,6 +11,7 @@ PROXY="aws ec2-instance-connect open-tunnel --instance-id $INSTANCE --profile de
 SSH_OPTS=(-i "$KEY" -o "ProxyCommand=$PROXY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o IdentitiesOnly=yes)
 if [[ "${1:-}" == "rsync" ]]; then shift
   args=(); for a in "$@"; do args+=("${a/gpu:/ubuntu@$INSTANCE:}"); done
-  exec rsync -az --info=progress2 -e "ssh ${SSH_OPTS[*]@Q}" "${args[@]}"
+  # macOS bash 3.2: build the -e string by hand (no ${var@Q})
+  exec rsync -az -e "ssh -i $KEY -o ProxyCommand='$PROXY' -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes" "${args[@]}"
 fi
 exec ssh "${SSH_OPTS[@]}" "ubuntu@$INSTANCE" "$@"
