@@ -253,17 +253,19 @@ class _ChildDone(Exception):
     pass
 
 
-def _run_with_fake_child(tmp_path, monkeypatch, cfg, produce_final=True):
+def _run_with_fake_child(tmp_path, monkeypatch, cfg, produce_final=True, result=(0, None), s3=None):
     """Run s.run() with the environment check and child process stubbed out."""
     seen = {}
     monkeypatch.setattr(s, "check_environment", lambda cfg: {"gpus": []})
+    if s3 is not None:
+        monkeypatch.setattr(s, "S3Sink", lambda *a, **k: s3)
 
-    def fake_child(cmd, env, cwd, log_path, cfg_, save_dir, offset, s3, meta):
+    def fake_child(cmd, env, cwd, log_path, cfg_, save_dir, offset, s3_, meta):
         seen.update(cmd=cmd, env=env, offset=offset, cwd=cwd)
         log_path.write_text("train/loss=0.5\n")
         if produce_final:
             put_ckpt(cfg_, cfg_["steps"])
-        return 0
+        return result
 
     monkeypatch.setattr(s, "_run_child", fake_child)
     code = s.run(cfg)
@@ -439,3 +441,193 @@ def test_child_env_pins_one_gpu(tmp_path, monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     _, seen = _run_with_fake_child(tmp_path, monkeypatch, make_cfg(tmp_path))
     assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+
+# --------------------------------------------------------------------------- run outcome / S3
+
+
+def test_s3_errors_after_successful_training_exit_zero(tmp_path, monkeypatch, capsys):
+    write_dataset(tmp_path / "data")
+    fake = FakeS3()
+    fake.errors.append("upload x failed")
+    code, _ = _run_with_fake_child(tmp_path, monkeypatch, make_cfg(tmp_path, s3_out="s3://b/p"), s3=fake)
+    assert code == 0
+    meta = json.loads((tmp_path / "out" / "run_meta.json").read_text())
+    assert meta["status"] == "completed_with_s3_errors" and meta["s3_errors"] == ["upload x failed"]
+    assert "S3 uploads failed" in capsys.readouterr().out
+    assert any(rel.endswith("train.log") for _, rel in fake.uploads)
+
+
+def test_interrupted_run_is_reported_and_log_uploaded(tmp_path, monkeypatch):
+    write_dataset(tmp_path / "data")
+    fake = FakeS3()
+    with pytest.raises(s.Interrupted):
+        _run_with_fake_child(tmp_path, monkeypatch, make_cfg(tmp_path, s3_out="s3://b/p"),
+                             produce_final=False, result=(-15, 15), s3=fake)
+    meta = json.loads((tmp_path / "out" / "run_meta.json").read_text())
+    assert meta["status"] == "interrupted" and meta["exit_code"] == -15
+    assert any(rel.endswith("train.log") for _, rel in fake.uploads)
+
+
+def test_failed_run_uploads_log(tmp_path, monkeypatch):
+    write_dataset(tmp_path / "data")
+    fake = FakeS3()
+    with pytest.raises(RuntimeError, match="exited with code 1"):
+        _run_with_fake_child(tmp_path, monkeypatch, make_cfg(tmp_path, s3_out="s3://b/p"),
+                             produce_final=False, result=(1, None), s3=fake)
+    meta = json.loads((tmp_path / "out" / "run_meta.json").read_text())
+    assert meta["status"] == "failed"
+    assert any(rel.endswith("train.log") for _, rel in fake.uploads)
+
+
+def test_s3sink_download_without_s3_out(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    calls = []
+
+    class Client:
+        def download_file(self, bucket, key, dest):
+            calls.append((bucket, key))
+            Path(dest).write_text("x")
+
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *a, **k: Client()))
+    sink = s.S3Sink(None, "B", None)
+    assert not sink.enabled and sink.upload(tmp_path / "f", "x") is None
+    assert sink.latest_checkpoint("B_s1_habcdef") is None
+    sink.download("s3://bkt/a/b.safetensors", tmp_path / "d" / "b.safetensors")
+    assert calls == [("bkt", "a/b.safetensors")]
+
+
+def test_paths_resolved_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = s.resolve(make_cfg(tmp_path, data_dir="data", checkpoint_dir="./ck", work_dir="w", resume="ck/x.safetensors"))
+    for k in ("data_dir", "checkpoint_dir", "work_dir", "resume"):
+        assert Path(cfg[k]).is_absolute(), k
+    assert cfg["data_dir"] == str((tmp_path / "data").resolve())
+
+
+def test_resume_prefers_fp32_ckpt_sibling(tmp_path):
+    cfg = resolved(tmp_path, resume="auto")
+    st = put_ckpt(cfg, 100)
+    plan = s.find_resume(cfg, NO_S3, tmp_path)
+    assert plan.checkpoint == str(st) == plan.safetensors
+    st.with_suffix(".ckpt").write_bytes(b"fp32")
+    plan = s.find_resume(cfg, NO_S3, tmp_path)
+    assert plan.checkpoint == str(st.with_suffix(".ckpt")) and plan.safetensors == str(st)
+
+
+# --------------------------------------------------------------------------- Syncer
+
+
+def _syncer(tmp_path, monkeypatch, offset=0):
+    cfg = resolved(tmp_path, run_id="r1")
+    save_dir = tmp_path / "work" / "seg"
+    demo_dir = save_dir / "demos"
+    demo_dir.mkdir(parents=True)
+    converted = []
+
+    def fake_convert(src, dst, metadata, tmp_dir):
+        assert Path(tmp_dir) == Path(cfg["work_dir"]) / "partial"
+        converted.append((src.name, dst.name, metadata["ravi_step"]))
+        write_fake_safetensors(dst, {"lora_config": "{}", **metadata})
+
+    monkeypatch.setattr(s, "convert_ckpt", fake_convert)
+    fake = FakeS3()
+    meta = s.RunMeta(cfg, [tmp_path / "out" / "run_meta.json"])
+    return cfg, s.Syncer(cfg, save_dir, demo_dir, offset, fake, meta), save_dir, demo_dir, converted, fake, meta
+
+
+def test_syncer_waits_for_stable_files_and_publishes_both_formats(tmp_path, monkeypatch):
+    cfg, sync, save_dir, demo_dir, converted, fake, meta = _syncer(tmp_path, monkeypatch, offset=200)
+    prefix = cfg["_identity"]["prefix"]
+    ck_dir = save_dir / "lightning_logs" / "version_0" / "checkpoints"
+    ck_dir.mkdir(parents=True)
+    done = ck_dir / "epoch=0-step=100.ckpt"
+    done.write_bytes(b"a" * 10)
+    growing = ck_dir / "epoch=0-step=200.ckpt"
+    growing.write_bytes(b"b" * 5)
+    (demo_dir / "demo_cfg_4_101.wav").write_bytes(b"w" * 8)
+
+    sync.poll()  # first sighting: nothing is stable yet
+    assert converted == []
+    growing.write_bytes(b"b" * 50)  # still being written
+    sync.poll()
+    assert converted == [("epoch=0-step=100.ckpt", s.ckpt_name(prefix, 300), "300")]
+    ckpt_dir = Path(cfg["checkpoint_dir"])
+    assert (ckpt_dir / s.ckpt_name(prefix, 300, "ckpt")).read_bytes() == b"a" * 10
+    assert s.read_safetensors_metadata(ckpt_dir / s.ckpt_name(prefix, 300))["ravi_cfg_hash"] == cfg["_identity"]["cfg_hash"]
+    rels = [rel for _, rel in fake.uploads]
+    assert f"checkpoints/{s.ckpt_name(prefix, 300)}" in rels and f"checkpoints/{s.ckpt_name(prefix, 300, 'ckpt')}" in rels
+    assert (Path(cfg["output_data_dir"]) / "demos" / "demo_step000301_cfg4.wav").is_file()
+    assert "runs/r1/demos/demo_step000301_cfg4.wav" in rels
+    assert not list((Path(cfg["work_dir"]) / "partial").glob("*"))  # temp files moved away
+
+    sync.poll()  # growing file now stable
+    assert [c[2] for c in converted] == ["300", "400"]
+    sync.poll(final=True)  # nothing new; no double publish
+    assert len(converted) == 2 and len(meta.data["checkpoints"]) == 2
+    assert meta.data["checkpoints"][0]["ckpt_fp32"].endswith(".ckpt")
+
+
+def test_syncer_final_poll_publishes_unstable_file(tmp_path, monkeypatch):
+    cfg, sync, save_dir, *_ , converted, fake, meta = _syncer(tmp_path, monkeypatch)
+    (save_dir / "epoch=0-step=100.ckpt").write_bytes(b"x")
+    sync.poll(final=True)
+    assert [c[2] for c in converted] == ["100"]
+
+
+# --------------------------------------------------------------------------- child lifecycle
+
+
+def _child_runner(tmp_path, monkeypatch, script):
+    cfg, sync, save_dir, demo_dir, converted, fake, meta = _syncer(tmp_path, monkeypatch)
+    import sys
+
+    cmd = [sys.executable, "-c", script]
+    return lambda: s._run_child(cmd, dict(__import__("os").environ), demo_dir, tmp_path / "out" / "train.log",
+                                cfg, save_dir, 0, fake, meta)
+
+
+def test_child_exit_code_and_log(tmp_path, monkeypatch):
+    run = _child_runner(tmp_path, monkeypatch, "import sys; print('hello\\rworld'); sys.exit(3)")
+    assert run() == (3, None)
+    assert (tmp_path / "out" / "train.log").read_text() == "hello\nworld\n"
+
+
+def test_sigterm_forwarded_then_sigkill_after_grace(tmp_path, monkeypatch):
+    import os
+    import signal
+    import threading
+    import time
+
+    monkeypatch.setattr(s, "KILL_GRACE_SECONDS", 0.5)
+    # child ignores SIGTERM, so only the SIGKILL fallback can stop it
+    script = ("import signal, time, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+              "print('ready', flush=True); time.sleep(30)")
+    run = _child_runner(tmp_path, monkeypatch, script)
+    threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    t0 = time.time()
+    code, sig = run()
+    assert sig == signal.SIGTERM and code == -signal.SIGKILL
+    assert time.time() - t0 < 10
+    assert signal.getsignal(signal.SIGTERM) is not None  # handler restored
+
+
+def test_child_killed_if_wrapper_raises(tmp_path, monkeypatch):
+    import subprocess
+
+    procs = []
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        procs.append(real_popen(*a, **k))
+        return procs[-1]
+
+    monkeypatch.setattr(s.subprocess, "Popen", popen)
+    monkeypatch.setattr(s.Syncer, "start", lambda self: (_ for _ in ()).throw(OSError("boom")))
+    run = _child_runner(tmp_path, monkeypatch, "import time; time.sleep(30)")
+    with pytest.raises(OSError, match="boom"):
+        run()
+    assert procs[0].poll() is not None

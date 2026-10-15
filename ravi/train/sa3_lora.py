@@ -312,6 +312,14 @@ def resolve(cfg: dict) -> dict:
         "SM_OUTPUT_DATA_DIR", "/opt/ml/output/data"
     )
     cfg["work_dir"] = cfg["work_dir"] or os.environ.get("RAVI_WORK_DIR") or "/opt/ml/ravi_work"
+    # Absolute paths: the trainer runs with cwd = its demo dir (demos land in its cwd,
+    # diffusion.py:937-939), so a relative data_dir/save_dir/checkpoint would resolve there.
+    for key in ("data_dir", "encoded_dir", "svd_bases_path", "sa3_root", "checkpoint_dir",
+                "model_dir", "output_data_dir", "work_dir"):
+        if cfg[key]:
+            cfg[key] = str(Path(str(cfg[key])).expanduser().resolve())
+    if cfg["resume"] not in ("none", "auto", "publish") and not cfg["resume"].startswith("s3://"):
+        cfg["resume"] = str(Path(cfg["resume"]).expanduser().resolve())
     cfg["_on_sagemaker"] = on_sm
     return cfg
 
@@ -616,16 +624,26 @@ def split_s3(uri: str) -> tuple[str, str]:
 
 
 class S3Sink:
+    """Uploads under ``{s3_out}/{arm}/``. ``enabled`` only governs uploads and listing;
+    :meth:`download` works without ``s3_out`` (``resume: s3://...``)."""
+
     def __init__(self, base_uri: str | None, arm: str, region: str | None):
         self.enabled = bool(base_uri)
         self.errors: list[str] = []
-        if not self.enabled:
-            return
-        import boto3
+        self.region = region
+        self._client = None
+        self.bucket, self.prefix = None, None
+        if self.enabled:
+            self.bucket, prefix = split_s3(base_uri)
+            self.prefix = "/".join(p for p in (prefix, str(arm)) if p)
 
-        self.bucket, prefix = split_s3(base_uri)
-        self.prefix = "/".join(p for p in (prefix, str(arm)) if p)
-        self.client = boto3.client("s3", region_name=region) if region else boto3.client("s3")
+    @property
+    def client(self):
+        if self._client is None:
+            import boto3
+
+            self._client = boto3.client("s3", region_name=self.region) if self.region else boto3.client("s3")
+        return self._client
 
     def uri(self, rel: str) -> str | None:
         return f"s3://{self.bucket}/{self.prefix}/{rel}" if self.enabled else None
@@ -636,9 +654,9 @@ class S3Sink:
         try:
             self.client.upload_file(str(path), self.bucket, f"{self.prefix}/{rel}")
             return self.uri(rel)
-        except Exception as e:  # recorded; run exits non-zero at the end
+        except Exception as e:  # recorded in run_meta; a finished training still exits 0
             msg = f"upload {path} -> {self.uri(rel)} failed: {e}"
-            print(f"[ravi] ERROR: {msg}", flush=True)
+            print(f"[ravi] ERROR: S3 {msg}", flush=True)
             self.errors.append(msg)
             return None
 
@@ -654,6 +672,14 @@ class S3Sink:
                 if step is not None and (best is None or step > best[0]):
                     best = (step, f"s3://{self.bucket}/{obj['Key']}")
         return best
+
+    def exists(self, uri: str) -> bool:
+        bucket, key = split_s3(uri)
+        try:
+            self.client.head_object(Bucket=bucket, Key=key)
+            return True
+        except Exception:
+            return False
 
     def download(self, uri: str, dest: Path) -> Path:
         bucket, key = split_s3(uri)
@@ -857,8 +883,16 @@ class Syncer:
                         raise
                     print(f"[ravi] checkpoint {ckpt} not ready ({e}); retrying", flush=True)
                     continue
+                # The Lightning .ckpt holds the same LoRA tensors in fp32; the .safetensors is
+                # fp16 (save_lora_safetensors casts, lora/utils.py:275-285). Resume from the .ckpt.
+                fp32 = self.ckpt_dir / ckpt_name(self.identity["prefix"], step, "ckpt")
+                self.partial_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self.partial_dir / f".{fp32.name}.partial"
+                shutil.copy2(ckpt, tmp)
+                publish_file(tmp, fp32)
                 uri = self.s3.upload(dst, f"checkpoints/{dst.name}")
-                self.meta.add_checkpoint(step, dst, uri)
+                uri_fp32 = self.s3.upload(fp32, f"checkpoints/{fp32.name}")
+                self.meta.add_checkpoint(step, dst, uri, fp32, uri_fp32)
                 print(f"[ravi] checkpoint step {step}: {dst}" + (f" -> {uri}" if uri else ""), flush=True)
                 self._done.add(ckpt)
                 changed = True
@@ -945,8 +979,10 @@ class RunMeta:
         }
         self._t0 = time.time()
 
-    def add_checkpoint(self, step: int, path: Path, uri: str | None) -> None:
-        self.data["checkpoints"].append({"step": step, "path": str(path), "s3": uri})
+    def add_checkpoint(self, step: int, path: Path, uri: str | None,
+                       ckpt: Path | None = None, ckpt_uri: str | None = None) -> None:
+        self.data["checkpoints"].append({"step": step, "path": str(path), "s3": uri,
+                                         "ckpt_fp32": str(ckpt) if ckpt else None, "ckpt_fp32_s3": ckpt_uri})
 
     def refresh_losses(self, save_dir: Path, offset: int) -> None:
         curve = read_loss_curve(save_dir, offset)
@@ -978,9 +1014,10 @@ class RunMeta:
 @dataclasses.dataclass
 class ResumePlan:
     offset: int = 0  # completed steps
-    checkpoint: str | None = None  # local path passed as --lora_checkpoint
+    checkpoint: str | None = None  # local path passed as --lora_checkpoint (fp32 .ckpt if found)
     source: str | None = None
     action: str = "train"  # train | publish
+    safetensors: str | None = None  # identity-checked adapter; what "publish" copies
 
 
 def local_checkpoints(ckpt_dir: Path, run_prefix: str) -> list[tuple[int, Path]]:
@@ -1030,7 +1067,24 @@ def find_resume(cfg: dict, s3: S3Sink, work_dir: Path) -> ResumePlan:
             if not path.is_file():
                 raise FileNotFoundError(src)
     step = check_identity(path, identity)
-    return _resume_action(cfg, mode, ResumePlan(step, str(path), src))
+    weights = _fp32_sibling(path, src, s3) or path
+    return _resume_action(cfg, mode, ResumePlan(step, str(weights), src, safetensors=str(path)))
+
+
+def _fp32_sibling(path: Path, src: str, s3: S3Sink) -> Path | None:
+    """The ``.ckpt`` next to a ``.safetensors`` (same stem), fetched from S3 if needed.
+    Its tensors are fp32; the .safetensors copy is fp16."""
+    local = path.with_suffix(".ckpt")
+    if local.is_file():
+        return local
+    if src.startswith("s3://") and src.endswith(".safetensors"):
+        uri = src[: -len(".safetensors")] + ".ckpt"
+        try:
+            if s3.exists(uri):
+                return s3.download(uri, local)
+        except Exception as e:
+            print(f"[ravi] WARNING: could not fetch {uri} ({e}); resuming from the fp16 .safetensors", flush=True)
+    return None
 
 
 def _resume_action(cfg: dict, mode: str, plan: ResumePlan) -> ResumePlan:
@@ -1091,8 +1145,8 @@ def run(cfg: dict, dry_run: bool = False) -> int:
 
     plan = ResumePlan() if dry_run else find_resume(cfg, s3, work_dir)
     offset, lora_ckpt, resume_src = plan.offset, plan.checkpoint, plan.source
-    if lora_ckpt:
-        check_resume_compat(lora_ckpt, cfg)
+    if plan.safetensors:
+        check_resume_compat(plan.safetensors, cfg)
     remaining = cfg["steps"] - offset
     save_dir = work_dir / f"segment_from_{offset:06d}"
     demo_dir = save_dir / "demos"
@@ -1141,8 +1195,9 @@ def run(cfg: dict, dry_run: bool = False) -> int:
         meta.data["env"] = check_environment(cfg)
         print(f"[ravi] env: {json.dumps(meta.data['env'])}", flush=True)
         if plan.action == "publish":  # only reachable with resume=publish (see _resume_action)
-            print(f"[ravi] resume=publish: {lora_ckpt} is at step {offset}; publishing it as the final adapter", flush=True)
-            final = Path(lora_ckpt)
+            print(f"[ravi] resume=publish: {plan.safetensors} is at step {offset}; publishing it as the final adapter",
+                  flush=True)
+            final = Path(plan.safetensors)
             exit_code = 0
         else:
             child_env = dict(os.environ)
@@ -1154,7 +1209,11 @@ def run(cfg: dict, dry_run: bool = False) -> int:
             child_env.setdefault("TOKENIZERS_PARALLELISM", "false")
             meta.data["status"] = "running"
             meta.write(s3)
-            exit_code = _run_child(cmd, child_env, demo_dir, out_dir / "train.log", cfg, save_dir, offset, s3, meta)
+            exit_code, got_signal = _run_child(
+                cmd, child_env, demo_dir, out_dir / "train.log", cfg, save_dir, offset, s3, meta
+            )
+            if got_signal is not None:
+                raise Interrupted(got_signal, exit_code)
             if exit_code != 0:
                 raise RuntimeError(f"train_lora.py exited with code {exit_code}")
             final = Path(cfg["checkpoint_dir"]) / ckpt_name(identity["prefix"], cfg["steps"])
@@ -1172,35 +1231,80 @@ def run(cfg: dict, dry_run: bool = False) -> int:
             log = out_dir / "train.log"
             if log.is_file():
                 meta.data["loss_curve_progress_bar"] = losses_from_log(log.read_text(errors="replace"))
+        _upload_log(s3, out_dir, cfg)
         status = "completed" if not s3.errors else "completed_with_s3_errors"
         meta.data["s3_errors"] = s3.errors
         meta.finish(status, exit_code)
         meta.write(s3)
-        if s3.enabled:
-            s3.upload(out_dir / "train.log", f"runs/{cfg['run_id']}/train.log")
-        return 0 if not s3.errors else 3
+        if s3.errors:
+            # Training succeeded and every file is in the local checkpoint/model dirs (which
+            # SageMaker syncs/packs itself), so the job is not failed over an upload.
+            bar = "!" * 78
+            print(f"[ravi] {bar}\n[ravi] WARNING: training completed but {len(s3.errors)} S3 uploads failed:", flush=True)
+            for err in s3.errors:
+                print(f"[ravi]   {err}", flush=True)
+            print(f"[ravi] the files are in {cfg['checkpoint_dir']} and {cfg['model_dir']}\n[ravi] {bar}", flush=True)
+        return 0
     except BaseException as e:
+        interrupted = isinstance(e, Interrupted)
         meta.data["error"] = f"{type(e).__name__}: {e}"
-        meta.finish("failed", getattr(e, "code", None))
+        meta.finish("interrupted" if interrupted else "failed",
+                    e.exit_code if interrupted else getattr(e, "code", None))
+        _upload_log(s3, out_dir, cfg)
         meta.write(s3)
         _write_failure(meta.data["error"])
         raise
 
 
-def _run_child(cmd, env, cwd, log_path, cfg, save_dir, offset, s3, meta) -> int:
+class Interrupted(RuntimeError):
+    """The wrapper received SIGTERM/SIGINT (SageMaker stop, spot interruption, docker stop)."""
+
+    def __init__(self, signum: int, exit_code: int | None):
+        self.signum, self.exit_code = signum, exit_code
+        super().__init__(f"interrupted by signal {signum}; trainer exit code {exit_code}")
+
+
+def _upload_log(s3: S3Sink, out_dir: Path, cfg: dict) -> None:
+    log = out_dir / "train.log"
+    if s3.enabled and log.is_file():
+        s3.upload(log, f"runs/{cfg['run_id']}/train.log")
+
+
+KILL_GRACE_SECONDS = 30
+
+
+def _run_child(cmd, env, cwd, log_path, cfg, save_dir, offset, s3, meta) -> tuple[int, int | None]:
+    """Run the trainer, tee its output, publish checkpoints while it runs.
+
+    Returns ``(exit_code, signal_received_or_None)``. On SIGTERM/SIGINT the trainer gets
+    SIGTERM and, if still alive after :data:`KILL_GRACE_SECONDS`, SIGKILL. If the wrapper
+    itself fails, the trainer is killed rather than orphaned."""
     print(f"[ravi] launching: {' '.join(cmd)}", flush=True)
     syncer = Syncer(cfg, save_dir, cwd, offset, s3, meta)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    got_signal: list[int] = []
+    killer: list[threading.Timer] = []
+
+    def _kill_if_alive():
+        if proc.poll() is None:
+            print(f"[ravi] trainer still alive {KILL_GRACE_SECONDS}s after SIGTERM; sending SIGKILL", flush=True)
+            proc.kill()
 
     def _forward(signum, _frame):
         print(f"[ravi] received signal {signum}; stopping trainer", flush=True)
+        got_signal.append(signum)
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
+            if not killer:
+                t = threading.Timer(KILL_GRACE_SECONDS, _kill_if_alive)
+                t.daemon = True
+                t.start()
+                killer.append(t)
 
-    old = {s: signal.signal(s, _forward) for s in (signal.SIGTERM, signal.SIGINT)}
-    syncer.start()
+    old = {sig: signal.signal(sig, _forward) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
+        syncer.start()
         with open(log_path, "ab") as log:
             fd = proc.stdout.fileno()
             while True:
@@ -1212,11 +1316,27 @@ def _run_child(cmd, env, cwd, log_path, cfg, save_dir, offset, s3, meta) -> int:
                 log.write(chunk.replace(b"\r", b"\n"))
         code = proc.wait()
     finally:
-        for s, h in old.items():
-            signal.signal(s, h)
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+        if proc.poll() is None:  # the wrapper raised while the trainer was running
+            proc.kill()
+            proc.wait()
+        for t in killer:
+            t.cancel()
         syncer.stop()
-    syncer.poll(final=True)
-    return code
+    sig = got_signal[0] if got_signal else None
+    try:
+        syncer.poll(final=True)
+    except Exception:
+        if code == 0 and sig is None:
+            raise
+        # trainer died mid-write; keep whatever was published already
+        traceback.print_exc()
+    if sig is not None:
+        print(f"[ravi] trainer interrupted (signal {sig}), exit code {code}", flush=True)
+    else:
+        print(f"[ravi] trainer exited with code {code}", flush=True)
+    return code, sig
 
 
 def main(argv: list[str] | None = None) -> int:
