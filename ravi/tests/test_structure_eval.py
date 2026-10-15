@@ -83,8 +83,21 @@ def test_fine_map():
     assert lm.map_label("silence", "songformer", "fine") == lm.IGNORE
 
 
-def test_fingerprint_stable():
-    assert lm.fingerprint() == lm.fingerprint() and len(lm.fingerprint()) == 12
+#: Fingerprint of the label map frozen on 2026-10-14. If this test fails the
+#: pre-registered mapping (coarse, fine, edge rule or aliases) was edited: add a
+#: new, separately named mapping instead of changing this literal.
+FROZEN_FINGERPRINT = "c1a4952a10ab"
+
+
+def test_fingerprint_pinned():
+    assert lm.fingerprint() == FROZEN_FINGERPRINT
+
+
+def test_fingerprint_covers_fine_scheme(monkeypatch):
+    fine = {tool: dict(t) for tool, t in lm.FINE.items()}
+    fine["human"]["transition"] = "bridge"
+    monkeypatch.setattr(lm, "FINE", fine)
+    assert lm.fingerprint() != FROZEN_FINGERPRINT
 
 
 def test_allin1_edge_absorb():
