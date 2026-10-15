@@ -8,12 +8,13 @@ SageMaker Training Job. See [SMOKE.md](SMOKE.md) for the first run on EC2.
 
 | Piece | Version | Source of the pin |
 |---|---|---|
-| Base | `nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04` | the CUDA 12.6 wheels in SA3's `pyproject.toml` |
+| Base | `nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04@sha256:5f0d2d82…` (`BASE_IMAGE` build-arg; the `cudnn-devel` variant only for a flash-attn source build) | the CUDA 12.6 wheels in SA3's `pyproject.toml` |
 | Python | 3.10 (installed by uv) | SA3 `.python-version` |
 | torch / torchaudio | 2.7.1+cu126 | SA3 `pyproject.toml` + `uv.lock`, installed with `uv sync --frozen --extra lora` |
 | pytorch_lightning | 2.5.5 | SA3 `lora` extra |
 | flash-attn | 2.6.3 (`+cu126torch2.7-cp310` prebuilt wheel) | URL taken from SA3 README, "Flash Attention" |
 | uv | 0.9.5 | |
+| tini | Ubuntu 22.04 package | PID 1: forwards SIGTERM to the wrapper, reaps worker zombies |
 | boto3 / pyyaml | 1.40.50 / 6.0.3 | boto3 is wrapper-only; pyyaml comes from SA3's `uv.lock` (installed unpinned under the exported lock as constraints) |
 
 `pytorch/pytorch:2.7.1-cuda12.6-cudnn9-devel` was not used: it ships Python 3.11, which
@@ -23,10 +24,15 @@ does not match SA3's `.python-version`.
 
 ```bash
 docker/sa3-train/build_and_push.sh            # buildx linux/amd64, --provenance=false, push to
-                                              # 297416720456.dkr.ecr.us-east-1.amazonaws.com/ravi-sa3-train
+                                              # 297416720456.dkr.ecr.us-east-1.amazonaws.com/ravi-sa3-train:<sha>-sa3-77e0398c
 PUSH=0 PROFILE= docker/sa3-train/build_and_push.sh   # local build only (EC2 box, instance role)
-FLASH_ATTN_WHEEL= MAX_JOBS=4 docker/sa3-train/build_and_push.sh  # compile flash-attn instead
+FLASH_ATTN_WHEEL= MAX_JOBS=4 docker/sa3-train/build_and_push.sh  # compile flash-attn (switches to the devel base)
+PUSH_LATEST=1 docker/sa3-train/build_and_push.sh     # also move :latest (off by default)
 ```
+
+A push refuses uncommitted changes under `ravi/` or `docker/sa3-train/` unless
+`ALLOW_DIRTY=1` (the tag then ends in `-dirty`). `RAVI_GIT_SHA` / `RAVI_IMAGE_TAG` are set in
+the last layer, so a new commit does not rebuild the environment.
 
 The build context is the repo root. `Dockerfile.dockerignore` keeps everything except
 `ravi/` out of it.
