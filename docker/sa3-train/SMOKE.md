@@ -25,7 +25,13 @@ container with `--network host` whenever it needs AWS credentials (`s3_out`,
 
 Until `ravi/captions/make_arms.py` exists, build a small arm-B-style directory on the Mac
 from the Phase 1 outputs. Every WAV gets a sibling `.txt`, and every clip is cropped to the
-trainer's window of exactly 2,072,576 samples (46.997 s), so upstream never random-crops.
+trainer's window of exactly 2,072,576 samples (46.997 s), so upstream never random-crops
+(`long_clip_policy: error` in `smoke.yaml` checks this).
+
+Caption files hold fields separated by `␞` (U+241E, `caption_aug.field_sep`), the trigger
+`rvkr` first: `rvkr␞{human caption}␞{genre tag}`. Augmentation shuffles and drops whole
+fields only, so commas inside the human caption are kept. The model always sees the fields
+joined with `", "` (`join_sep`), including in the unaugmented demos.
 
 ```bash
 .venv/bin/python - <<'EOF'
@@ -35,6 +41,7 @@ from pathlib import Path
 import pandas as pd
 import soundfile as sf
 
+FS = "\u241e"                                       # caption_aug.field_sep
 WINDOW = (int(47 * 44100) // 4096) * 4096          # train_lora.py:105 -> 2072576
 m = pd.read_parquet("manifests/tracks.parquet").set_index("track_id")
 train = json.load(open("manifests/splits.json"))["train"]
@@ -49,7 +56,8 @@ for tid in train:
     audio, sr = sf.read(src, frames=WINDOW, dtype="float32", always_2d=True)
     assert sr == 44100
     sf.write(out / src.name, audio, sr, subtype="FLOAT")
-    (out / src.name).with_suffix(".txt").write_text(f"rvkr, {r.human_caption.strip()}, {r.human_genre_tag}")
+    fields = ["rvkr", " ".join(r.human_caption.split()), r.human_genre_tag.strip()]
+    (out / src.name).with_suffix(".txt").write_text(FS.join(fields), encoding="utf-8")
     n += 1
     if n == 32:
         break
@@ -60,9 +68,8 @@ rsync -a prepared/smoke_B/ ubuntu@$IP:~/ravi/data/B_smoke/
 ssh -i ~/.ssh/fxjepa-oct2026.pem ubuntu@$IP
 ```
 
-Human captions contain commas. The augmentation splits on commas, so the free-text caption
-is shuffled in pieces. That is acceptable for the smoke run; make_arms has to decide on
-this before the grid.
+`smoke.yaml` protects field 1 (the human caption) from being dropped
+(`non_droppable_fields: [1]`), so `p_drop_field` can only drop the genre tag.
 
 ## 2. Build (on the box)
 
@@ -102,9 +109,13 @@ docker run --rm \
 ```
 
 Expected: `[ravi] data: {"sample_size": 2072576, ..., "n_audio": 32, "n_missing_txt": 0,
-"n_longer_than_window": 0, ...}` and an argv containing
+"n_bad_trigger": 0, "n_longer_than_window": 0, ...}`, then `"identity": {"prefix":
+"B_smoke_s42_h<hash6>", ...}`, `"resume": "none"` and an argv containing
 `--model medium-base ... --rank 16 --adapter_type dora-rows ... --steps 300 ... --duration 47.0
-... --checkpoint_every 100 ... --exclude seconds_total`.
+... --checkpoint_every 100 ... --exclude seconds_total`. Every checkpoint of this run is named
+after that prefix; the hash covers model, rank, alpha, adapter type, lr, steps, duration,
+include/exclude, data dir name and the caption_aug block, so changing any of them starts a
+new identity instead of resuming the old one.
 
 ## 5. 300-step run
 
@@ -124,6 +135,10 @@ docker run --rm --gpus all --shm-size 16g --network host \
   "$IMG" --config /config/smoke.yaml 2>&1 | tee ~/ravi/smoke/console.log
 ```
 
+Stop a run with `docker stop -t 60 <container>`, not the default 10 s: the wrapper sends the
+trainer SIGTERM and waits up to 30 s before SIGKILL, then writes `run_meta.json` with
+`status: interrupted`.
+
 `--shm-size` is needed because the 3 DataLoader workers pass 47 s stereo clips through
 shared memory, and Docker's 64 MB default is too small for that. The first run also
 downloads medium-base and T5Gemma into `~/ravi/hf_home`.
@@ -133,25 +148,29 @@ downloads medium-base and T5Gemma into `~/ravi/hf_home`.
 | Line | Source |
 |---|---|
 | `[ravi] env: {... "gpu": "NVIDIA L40S", "flash_attn_import": "ok", ...}` | wrapper preflight |
-| `[ravi] caption augmentation installed: {...}` | `ravi/train/_launch_train_lora.py` |
+| `[ravi] caption augmentation installed: {..., "field_sep": "\u241e", ...}` | `ravi/train/_launch_train_lora.py` |
 | `Found 32 files` | `stable_audio_3/data/dataset.py:230` |
 | `LoRA config: rank=16, alpha=16, adapter_type=dora-rows` and `  exclude: ['seconds_total']` | `training/diffusion.py:93-97` |
 | `lora layers: <N>` | `training/diffusion.py:117` |
-| `Demo sample 0..3: prompt=rvkr, ... seconds_total=47` (clean captions) | `train_lora.py:240-244` |
-| `[ravi] checkpoint step 100/200/300: /opt/ml/checkpoints/B_smoke_step000{100,200,300}.safetensors` | wrapper |
+| `Demo sample 0..3: prompt=rvkr, ... seconds_total=47` (clean captions, fields joined with `, `) | `train_lora.py:240-244` |
+| `[ravi] checkpoint step 100/200/300: /opt/ml/checkpoints/B_smoke_s42_h<hash6>_step000{100,200,300}.safetensors` | wrapper |
+| `[ravi] trainer exited with code 0` | wrapper |
 
-These must not appear: `flash_attn not installed` (`models/transformer.py:26`) and
-`Couldn't load file` (`data/dataset.py:314`, a clip silently replaced by another):
+These must not appear: `flash_attn not installed` (`models/transformer.py:26`),
+`Couldn't load file` (`data/dataset.py:314`, a clip silently replaced by another) and the
+field separator `␞` in any prompt (it must always be rendered as `, `):
 
 ```bash
 grep -cE "flash_attn not installed|Couldn't load file" ~/ravi/smoke/console.log   # expect 0
+grep -c "prompt=.*$(printf '\xe2\x90\x9e')" ~/ravi/smoke/console.log            # expect 0
 ```
 
 ### Expected files
 
 ```
-~/ravi/smoke/checkpoints/  B_smoke_step000100.safetensors  B_smoke_step000200.safetensors
-                           B_smoke_step000300.safetensors  B_smoke_run_meta.json
+~/ravi/smoke/checkpoints/  B_smoke_s42_h<hash6>_step000{100,200,300}.safetensors   (fp16, for inference)
+                           B_smoke_s42_h<hash6>_step000{100,200,300}.ckpt          (fp32, for resume)
+                           B_smoke_s42_h<hash6>_run_meta.json
 ~/ravi/smoke/model/        adapter.safetensors (= step 300)  run_meta.json
 ~/ravi/smoke/output/data/  train.log  metrics_from_000000.csv  run_meta.json
 ~/ravi/smoke/output/data/demos/  demo_step000001_cfg{2,4,7}.wav  demo_step000101_cfg{2,4,7}.wav
@@ -189,7 +208,8 @@ A run passes when:
   the first-third mean. Flow-matching loss is noisy, and the adapter starts from the base
   model's own behaviour, so expect a small decrease, not a large one.
 - `lora_config` shows `rank 16`, `adapter_type dora-rows`, `exclude ['seconds_total']`, and
-  `seconds_total keys: []`.
+  `seconds_total keys: []`. The metadata also carries `ravi_arm`, `ravi_seed`, `ravi_step`
+  and `ravi_cfg_hash`.
 - You have listened to the demos: step 201 should not be noise or silence.
 
 ## 6. Adapter loads in inference (post-trained `medium`, which is the serving target, and `medium-base`)
@@ -218,14 +238,28 @@ This is only a load-and-run check. The inpainting go/no-go is Tier 0 (Phase 2.3)
 
 ## 7. Optional: resume path
 
+Resume is off by default outside SageMaker (`resume: none`). To exercise it, start the
+step-5 command again with fresh dirs, stop it after the step-200 checkpoint line, then rerun
+it with `--set resume=auto`:
+
 ```bash
-# same docker run as in step 5, plus:  --set steps=400
+docker stop -t 60 <container>      # after "[ravi] checkpoint step 200: ..."
+# same docker run as in step 5, plus:  --set resume=auto
 ```
 
-Expected: `resume: {"completed_steps": 300, ...}` in `run_meta.json`, a child argv with
-`--steps 100 --seed 342 --lora_checkpoint /opt/ml/checkpoints/B_smoke_step000300.safetensors`,
-and a new `B_smoke_step000400.safetensors`. The resume is weights-only: AdamW state is not
-restored, because upstream does not save it.
+Expected: the first run's `run_meta.json` has `status: interrupted`; the second has
+`resume: {"completed_steps": 200, "action": "train", ...}`, a child argv with
+`--steps 100 --seed 242 --lora_checkpoint /opt/ml/checkpoints/B_smoke_s42_h<hash6>_step000200.ckpt`
+(the fp32 `.ckpt`, not the fp16 `.safetensors`), and a new `..._step000300.safetensors`. The
+resume is weights-only: AdamW state is not restored, because upstream does not save it.
+
+Two guards to check while you are at it:
+
+- Rerunning with `--set resume=auto` once step 300 exists fails with "already reached
+  steps=300. Set resume=publish ...". `--set resume=publish` copies it to
+  `model/adapter.safetensors` without training.
+- `--set resume=auto --set seed=43` does not pick up the seed-42 checkpoints: it is a new
+  identity (`B_smoke_s43_h<hash6>`) and trains from step 0.
 
 ## 8. Push
 

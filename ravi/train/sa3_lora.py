@@ -207,7 +207,7 @@ def _merge(cfg: dict, overrides: dict) -> None:
 
 def _load_file(path: str | Path) -> dict:
     path = Path(path)
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     if path.suffix.lower() in (".yaml", ".yml"):
         import yaml  # installed in the image
 
@@ -446,7 +446,7 @@ def scan_dataset(cfg: dict) -> dict:
         if not txt.exists():
             missing_txt.append(str(f))
             continue
-        text = txt.read_text().strip()
+        text = txt.read_text(encoding="utf-8").strip()
         if not text:
             empty_txt.append(str(f))
         elif aug.enabled:

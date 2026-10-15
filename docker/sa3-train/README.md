@@ -43,7 +43,10 @@ The build context is the repo root. `Dockerfile.dockerignore` keeps everything e
 
 Precedence, lowest first: defaults < `--config` YAML/JSON (or a `config` hyperparameter
 naming such a file) < `hyperparameters.json` < `--set` / `--s3-out`. Dotted keys set
-nested values (`caption_aug.p_lowercase=0.25`). Unknown keys are an error.
+nested values (`caption_aug.p_lowercase=0.25`). Unknown keys are an error. Values of
+non-string keys may be JSON-encoded strings (`"6000"`, `"true"`, `'{"p_lowercase": 0.25}'`).
+String keys (`arm`, `run_id`, paths, URIs, enum choices) are never parsed, so `arm: "123"`
+stays a string; only a JSON-quoted string (`'"B"'`, as the SageMaker SDK sends it) is unwrapped.
 
 | Key | Default | Maps to |
 |---|---|---|
@@ -57,17 +60,18 @@ nested values (`caption_aug.p_lowercase=0.25`). Unknown keys are an error.
 | `steps`, `checkpoint_every` | 6000, 500 | `--steps`, `--checkpoint_every`; steps must be a multiple |
 | `demo_every`, `log_every` | 500, 50 | `--demo_every`, `--log_every` |
 | `duration` | 47 | `--duration` (window = 46.997 s after alignment to 4096 samples) |
-| `seed` | 42 | `--seed` (+N when resuming from step N) |
+| `seed` | 42 | `--seed` (+N when resuming from step N); part of the checkpoint name |
 | `batch_size`, `num_workers` | 1, 3 | `--batch_size`, `--num_workers` |
 | `base_precision` | `bf16` | `--base_precision` |
 | `exclude_duration_conditioner` | true | adds `seconds_total` to `--exclude` |
-| `include`, `exclude` | – | extra `--include` / `--exclude` substrings |
-| `caption_aug` | see `ravi/train/caption_aug.py` | online augmentation, applied in DataLoader workers |
+| `include`, `exclude` | – | extra `--include` / `--exclude` substrings (list, or one whitespace-separated string) |
+| `caption_aug` | disabled | online augmentation in DataLoader workers; an arm opts in with `enabled: true`. Captions are fields separated by `field_sep` (`␞`, U+241E), shown to the model joined by `join_sep` (`", "`); first field must be `trigger` (`rvkr`); `non_droppable_fields`, `atomic_tail_prefixes` (`sections:` kept verbatim and last). See `ravi/train/caption_aug.py` |
 | `inpaint_mask_type_probabilities` | upstream `[0.1, 0.8, 0.1]` | overrides `train_lora.py:179` (mask-aware ablation only) |
-| `resume` | `auto` | `auto` / `none` / path or `s3://` URI of an `{arm}_step{N}.safetensors` |
+| `resume` | `auto` on SageMaker, `none` elsewhere | `none` / `auto` (newest checkpoint of this run identity, max of local and S3; a finished one is an error) / `publish` (publish the step-`steps` checkpoint without training) / path or `s3://` URI of a ravi `.safetensors` |
 | `s3_out` | – | checkpoints, demos and `run_meta.json` are uploaded under `{s3_out}/{arm}/` |
 | `hf_token_ssm_param` | – | SSM parameter to read `HF_TOKEN` from if it is not in the environment |
-| `long_clip_policy` | `warn` | `error`: refuse clips longer than the window (upstream random-crops them) |
+| `long_clip_policy` | `error` (`warn` if `smoke: true`) | clips longer than the window are random-cropped upstream with `seconds_total` (and hence the noise-schedule shift) taken from the full file |
+| `smoke` | false | marks a smoke/debug run; only changes `long_clip_policy`'s default |
 
 ## SageMaker conventions honoured
 
@@ -76,12 +80,13 @@ nested values (`caption_aug.p_lowercase=0.25`). Unknown keys are an error.
 | `docker run <image> train` | a leading `train` argument is ignored |
 | `/opt/ml/input/config/hyperparameters.json` | merged over the YAML. Values may be JSON-encoded strings; keys starting `sagemaker_` are ignored |
 | `SM_CHANNEL_TRAIN` | default `data_dir` (channel `train`, File mode) |
-| `/opt/ml/checkpoints` | `{arm}_step{N:06d}.safetensors` after every checkpoint, plus `{arm}_run_meta.json`. Set `checkpoint_local_path` to this and `checkpoint_s3_uri` so SageMaker syncs it and restores it on spot restarts, which `resume: auto` then picks up |
+| `/opt/ml/checkpoints` | `{arm}_s{seed}_h{hash6}_step{N:06d}.safetensors` (fp16, `ravi_*` identity in the metadata) and `.ckpt` (fp32 Lightning file, used for warm-start resume) after every checkpoint, plus `{arm}_s{seed}_h{hash6}_run_meta.json`. Set `checkpoint_local_path` to this and `checkpoint_s3_uri` so SageMaker syncs it and restores it on spot restarts, which `resume: auto` (the SageMaker default) then picks up. Temp files are written under `/opt/ml/ravi_work/partial`, never here |
 | `SM_MODEL_DIR` (`/opt/ml/model`) | `adapter.safetensors` (final step) + `run_meta.json`, packed by SageMaker into `model.tar.gz` |
 | `SM_OUTPUT_DATA_DIR` (`/opt/ml/output/data`) | `train.log`, `metrics_from_{N}.csv`, `demos/demo_step{N}_cfg{c}.wav`, `run_meta.json` |
-| `/opt/ml/output/failure` | one-line reason on failure; the exit code is non-zero |
+| `/opt/ml/output/failure` | one-line reason on failure; the exit code is non-zero. S3 upload errors after a successful training are logged loudly and recorded (`status: completed_with_s3_errors`) but exit 0 |
 | `TRAINING_JOB_NAME` | default `run_id` |
-| SIGTERM (stop / spot interruption) | forwarded to the trainer; the run is marked failed and the last checkpoint stays in `/opt/ml/checkpoints` |
+| SIGTERM (stop / spot interruption) | `tini` passes it to the wrapper, which sends SIGTERM to the trainer and SIGKILL after 30 s; the run is marked `interrupted`, `train.log` is uploaded, and the last checkpoint stays in `/opt/ml/checkpoints` |
+| Multi-GPU instances | the trainer is pinned to one GPU (`CUDA_VISIBLE_DEVICES=0` unless set); `run_meta.env.gpus` lists all of them |
 
 Scratch files (Lightning `.ckpt`, the CSV logger, raw demos) go to `/opt/ml/ravi_work/{run_id}`
 (`RAVI_WORK_DIR` overrides). The model weights download to `HF_HOME=/opt/hf_home`. For a
@@ -141,7 +146,10 @@ est.fit({"train": "s3://uaudio-ravi-corpus-dev-297416720456/arms/B/"})
   wrapper converts each one to `.safetensors` with upstream's
   `convert_lora_ckpt_to_safetensors`; DoRA row norms are not baked in, so they are
   recomputed against whichever base the adapter is loaded onto.
-- **Resume** = weights-only warm start via `--lora_checkpoint` (AdamW moments reset).
+- **Resume** = weights-only warm start via `--lora_checkpoint` (AdamW moments reset). The
+  wrapper passes the fp32 `.ckpt`: `save_lora_safetensors` casts the adapter to fp16
+  (`models/lora/utils.py:275-285`), so resuming from the `.safetensors` would round the
+  weights once per resume.
 - **Demos**: at global steps 1, `demo_every+1`, … (`diffusion.py:899-900`), 4 clips from
   the first batch, 50 steps, CFG 2/4/7, written to the trainer's working directory
   (`diffusion.py:937-939`). The wrapper collects them from there. The demo prompts are the

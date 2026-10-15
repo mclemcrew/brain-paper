@@ -37,6 +37,7 @@ ARG MAX_JOBS=4
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUTF8=1 \
     UV_PYTHON_INSTALL_DIR=/opt/uv/python \
     UV_CACHE_DIR=/tmp/uv-cache \
     UV_LINK_MODE=copy \
