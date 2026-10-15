@@ -6,7 +6,14 @@ Usage::
         --audio-dir ~/Downloads/ravi_dataset \
         --desc-dir ~/Downloads/descriptions \
         --labels-dir ~/Downloads/labels \
+        [--manual-links manifests/manual_links.json] \
         --out manifests/tracks.parquet
+
+``alt_family`` groups tracks that must never be split across train/val/test
+(see :func:`assign_families`): ``[ALT]`` references, duplicate copilot ids,
+identical title stems, the ``[AKA]`` neighbour rule, and the audio
+near-duplicate pairs in ``manifests/manual_links.json`` (produced by
+:mod:`ravi.data.audio_similarity`, hand-editable).
 
 The data directories are treated as untrusted input: files are only read
 (MP3 tags via mutagen, durations via ``ffprobe`` invoked with an argument
@@ -43,6 +50,10 @@ _ID_RE = re.compile(r"\b\d{4}\b")
 JUNK_RE = re.compile(
     r"\bno\s*audio\b|^\W*n/?a\W*$|not working|label not found|no audio clip", re.IGNORECASE
 )
+
+
+AKA_WINDOW = 5  # copilot ids; see assign_families
+DEFAULT_MANUAL_LINKS = Path(__file__).resolve().parents[2] / "manifests" / "manual_links.json"
 
 
 def is_ignored_name(name: str) -> bool:
@@ -89,6 +100,30 @@ def parse_filename(name: str) -> ParsedName:
         license_flag=tokens[-1] if tokens else None,
         license_tokens=tokens,
     )
+
+
+_STEM_PAREN_RE = re.compile(r"\([^)]*\)?|\[[^\]]*\]?")
+_STEM_WORDS_RE = re.compile(
+    r"\b(?:re)?mix(?:es)?\b|\bparts?\b|\bpt\b|\bversions?\b|\bver\b|\bedit\b|\balt(?:ernate)?\b|\btake\b"
+)
+
+
+def title_stem(title: str | None) -> str:
+    """Normalised title for grouping alternate versions.
+
+    Lower-case; drop parentheticals (also an unclosed trailing one), licence
+    tokens, the words mix/remix/part/pt/version/ver/edit/alt/alternate/take,
+    punctuation, and trailing numbers. ``"Move, Move, Move (Tribal Mix)"`` and
+    ``"Decade Chase 2"`` become ``"move move move"`` and ``"decade chase"``.
+    Returns ``""`` for an empty title.
+    """
+    t = (title or "").lower()
+    t = _STEM_PAREN_RE.sub(" ", t)
+    t = _LICENSE_RE.sub(" ", t.upper()).lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    t = _STEM_WORDS_RE.sub(" ", t)
+    t = re.sub(r"(?:\s+\d+)+\s*$", "", " " + t.strip())
+    return re.sub(r"\s+", " ", t).strip()
 
 
 # --------------------------------------------------------------------------- ID3
@@ -233,11 +268,32 @@ class UnionFind:
             self.parent[hi] = lo
 
 
-def assign_families(copilot_ids: list[str], alt_refs: list[list[str]]) -> tuple[list[int], list[str]]:
-    """Union-find over copilot ids. Rows sharing a copilot id share a node (so
-    duplicate ids 0207/0564 are merged automatically); each ``[ALT]`` reference
-    to an id present in the corpus merges the two nodes. References to ids not
-    in the corpus are returned as ``missing`` and otherwise ignored.
+def assign_families(
+    copilot_ids: list[str],
+    alt_refs: list[list[str]],
+    *,
+    track_ids: list[str] | None = None,
+    title_stems: list[str] | None = None,
+    is_aka: list[bool] | None = None,
+    genre_raw: list[str] | None = None,
+    manual_links: list[list] | None = None,
+    aka_window: int = AKA_WINDOW,
+) -> tuple[list[int], list[str]]:
+    """Union-find over copilot ids; returns ``(family per row, missing refs)``.
+
+    Rows sharing a copilot id share a node, so duplicate ids (0207, 0564) are
+    merged automatically. Then, in order:
+
+    1. each ``[ALT]`` reference to an id present in the corpus merges the two
+       nodes (references to absent ids are returned as ``missing``;
+       self-references are no-ops);
+    2. rows with the same non-empty :func:`title_stem` are merged;
+    3. ``[AKA]`` rule: a row with ``is_aka``, no ``[ALT]`` refs and still a
+       singleton family after 1-2 is merged with every row whose
+       ``id3_genre_raw`` is identical and whose copilot id is within
+       ``aka_window`` (``[AKA]`` marks an alias of a neighbouring upload);
+    4. every ``[track_id_a, track_id_b, ...]`` pair in ``manual_links`` is
+       merged (needs ``track_ids``; unknown ids raise ``KeyError``).
 
     Family ids are dense ints ordered by the smallest copilot id in the family.
     """
@@ -252,9 +308,66 @@ def assign_families(copilot_ids: list[str], alt_refs: list[list[str]]) -> tuple[
                 uf.union(cid, ref)
             else:
                 missing.append(f"{cid}->{ref}")
+
+    if title_stems is not None:
+        first_of_stem: dict[str, str] = {}
+        for cid, st in zip(copilot_ids, title_stems):
+            if st:
+                uf.union(first_of_stem.setdefault(st, cid), cid)
+
+    if is_aka is not None and genre_raw is not None:
+        size: Counter[str] = Counter(uf.find(c) for c in set(copilot_ids))
+        rows_per_cid = Counter(copilot_ids)
+        merges: list[tuple[str, str]] = []
+        for i, (cid, aka, refs, g) in enumerate(zip(copilot_ids, is_aka, alt_refs, genre_raw)):
+            if not aka or refs or size[uf.find(cid)] != 1 or rows_per_cid[cid] != 1:
+                continue
+            for cid2, g2 in zip(copilot_ids, genre_raw):
+                if cid2 != cid and g2 == g and abs(int(cid2) - int(cid)) <= aka_window:
+                    merges.append((cid, cid2))
+        for a, b in merges:  # decided on the pre-rule state, so order does not matter
+            uf.union(a, b)
+
+    if manual_links:
+        if track_ids is None:
+            raise ValueError("manual_links needs track_ids")
+        cid_of = dict(zip(track_ids, copilot_ids))
+        for link in manual_links:
+            a, b = link[0], link[1]
+            unknown = [t for t in (a, b) if t not in cid_of]
+            if unknown:
+                raise KeyError(f"manual link {a!r} <-> {b!r}: track_id not in corpus: {unknown}")
+            uf.union(cid_of[a], cid_of[b])
+
     roots = sorted({uf.find(c) for c in copilot_ids})
     fam_of_root = {r: i for i, r in enumerate(roots)}
     return [fam_of_root[uf.find(c)] for c in copilot_ids], missing
+
+
+def families_from_manifest(df: pd.DataFrame, manual_links: list[list] | None = None) -> list[int]:
+    """:func:`assign_families` with every rule, from manifest columns."""
+    stems = df["title_stem"].tolist() if "title_stem" in df else [title_stem(t) for t in df["title"]]
+    fam, _ = assign_families(
+        df["copilot_id"].tolist(),
+        [list(r) for r in df["id3_alt_refs"]],
+        track_ids=df["track_id"].tolist(),
+        title_stems=stems,
+        is_aka=df["id3_is_aka"].astype(bool).tolist(),
+        genre_raw=df["id3_genre_raw"].tolist(),
+        manual_links=manual_links,
+    )
+    return fam
+
+
+def load_manual_links(path: Path | None) -> list[list]:
+    if path is None or not Path(path).exists():
+        return []
+    data = json.loads(Path(path).read_text())
+    pairs = data.get("pairs", [])
+    for p in pairs:
+        if not (isinstance(p, list) and len(p) >= 2 and all(isinstance(t, str) for t in p[:2])):
+            raise ValueError(f"{path}: malformed pair {p!r}")
+    return pairs
 
 
 # --------------------------------------------------------------------------- main
@@ -267,7 +380,17 @@ def list_audio(audio_dir: Path) -> list[Path]:
     )
 
 
-def build_manifest(audio_dir: Path, desc_dir: Path, labels_dir: Path, workers: int = 8) -> pd.DataFrame:
+def build_manifest(
+    audio_dir: Path,
+    desc_dir: Path,
+    labels_dir: Path,
+    workers: int = 8,
+    manual_links: list[list] | Path | None = DEFAULT_MANUAL_LINKS,
+) -> pd.DataFrame:
+    """``manual_links`` is a list of pairs or a path to ``manual_links.json``
+    (a missing file means no links)."""
+    if manual_links is None or isinstance(manual_links, (str, Path)):
+        manual_links = load_manual_links(Path(manual_links) if manual_links is not None else None)
     audio = list_audio(audio_dir)
     with ThreadPoolExecutor(workers) as ex:
         probes = list(ex.map(ffprobe_audio, audio))
@@ -282,6 +405,7 @@ def build_manifest(audio_dir: Path, desc_dir: Path, labels_dir: Path, workers: i
             "audio_path": str(path),
             "copilot_id": pn.copilot_id,
             "title": pn.title,
+            "title_stem": title_stem(pn.title),
             "license_flag": pn.license_flag,
             "license_tokens": list(pn.license_tokens),
             **probe,
@@ -323,9 +447,19 @@ def build_manifest(audio_dir: Path, desc_dir: Path, labels_dir: Path, workers: i
         rows.append(row)
 
     df = pd.DataFrame(rows)
-    df["alt_family"], missing = assign_families(df["copilot_id"].tolist(), df["id3_alt_refs"].tolist())
-    if missing:
-        log.warning("[ALT] references to ids not in corpus: %s", ", ".join(missing))
+    present = set(df["copilot_id"])
+    df["alt_refs_missing"] = [[r for r in refs if r not in present] for refs in df["id3_alt_refs"]]
+    df["alt_self_ref"] = [cid in refs for cid, refs in zip(df["copilot_id"], df["id3_alt_refs"])]
+    for r in df.itertuples():
+        if r.alt_self_ref:
+            log.warning("[ALT] self-reference: %s refers to its own id %s", r.track_id, r.copilot_id)
+        if r.alt_refs_missing:
+            log.warning("[ALT] references to ids not in corpus: %s -> %s", r.track_id, " ".join(r.alt_refs_missing))
+    links_in_corpus = [p for p in manual_links if p[0] in set(df["track_id"]) and p[1] in set(df["track_id"])]
+    if len(links_in_corpus) != len(manual_links):
+        dropped = [p[:2] for p in manual_links if p not in links_in_corpus]
+        log.warning("manual links naming tracks not in this corpus ignored: %s", dropped)
+    df["alt_family"] = families_from_manifest(df, links_in_corpus)
     df["id3_bpm"] = df["id3_bpm"].astype("Int64")
 
     # Orphans: description/label files that matched no audio file.
@@ -353,6 +487,8 @@ def summarize(df: pd.DataFrame) -> str:
         f"hours             {df.duration_s.sum() / 3600:.3f}",
         f"id3_bpm present   {int(df.id3_bpm.notna().sum())}",
         f"alt refs present  {int(df.id3_alt_refs.map(len).gt(0).sum())}",
+        f"alt refs missing  {int(df.alt_refs_missing.map(len).gt(0).sum())}  self-refs {int(df.alt_self_ref.sum())}",
+        f"title stems shared {int(df[df.title_stem != ''].title_stem.duplicated(keep=False).sum())} tracks",
         f"tracks w/ label issues {int(df.n_label_issues.gt(0).sum())}",
     ]
     return "\n".join(lines)
@@ -364,12 +500,15 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--desc-dir", type=Path, required=True)
     ap.add_argument("--labels-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=Path("manifests/tracks.parquet"))
+    ap.add_argument("--manual-links", type=Path, default=DEFAULT_MANUAL_LINKS,
+                    help="near-duplicate pairs to keep in one family (missing file = none)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("-v", "--verbose", action="store_true", help="log every dropped/repaired label line")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
-    df = build_manifest(args.audio_dir.expanduser(), args.desc_dir.expanduser(), args.labels_dir.expanduser(), args.workers)
+    df = build_manifest(args.audio_dir.expanduser(), args.desc_dir.expanduser(), args.labels_dir.expanduser(),
+                        args.workers, manual_links=args.manual_links)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(args.out, index=False)
     print(summarize(df))
