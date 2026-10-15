@@ -28,3 +28,17 @@ adapter (0.41 → 0.35 at s=1.0); to be re-read after the loudness-normalised CL
 Decision: GO. Keep the upstream mask mix; proceed with the tier-1 grid (A, B, E @ 6k) as queued.
 Re-run `run_eval` with the fixed metrics (PCA'd FAD∞, clip bootstrap, LUFS-matched CLAP,
 per-track clustering) on the same outputs before quoting numbers; n=20 is directional only.
+
+### Update (same day) — re-run with the reviewed metrics (commit a99aefa: PCA-64 FAD∞, clip bootstrap, LUFS-matched CLAP, per-track clustering, beat-grid agreement, centred MERT)
+
+Paired per-track comparisons vs base, n = 20 regions:
+
+| metric | LoRA s=0.5 | LoRA s=1.0 | upper anchor | lower anchor |
+|---|---|---|---|---|
+| CLAP region sim (median diff, p two-sided) | −0.003 (0.93) | −0.0005 (0.84) | +0.178 (<1e-5) | −0.280 (<1e-5) |
+| MERT region sim, centred | −0.010 (0.84) | −0.007 (0.62) | +0.554 (<1e-5) | −0.390 (<1e-5) |
+| |seam delta| | −0.007 (0.41) | +0.002 (0.93) | −0.056 (<1e-5) | +0.059 (<1e-5) |
+| key agreement (n=10 gated) | +0.3 (0.25) | +0.3 (0.25) | +0.3 (0.45) | −0.3 (0.38) |
+
+No metric moves against the LoRA; anchors separate as designed. GO stands. CLAP FAD∞ is NaN for
+tier 0 by design (420 windows < the 500-row floor) — distance metrics are a tier-1 question.
