@@ -56,7 +56,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from ravi.train.caption_aug import CaptionAugConfig
+from ravi.train.caption_aug import CaptionAugConfig, check_trigger
 
 # --------------------------------------------------------------------------- config
 
@@ -310,9 +310,8 @@ def build_train_lora_argv(
 
 def build_child_cmd(cfg: dict, train_argv: list[str]) -> list[str]:
     cmd = [sys.executable, "-m", "ravi.train._launch_train_lora", "--sa3-root", str(cfg["sa3_root"])]
-    aug = CaptionAugConfig.from_dict(cfg["caption_aug"])
-    if aug.enabled:
-        cmd += ["--caption-aug-json", aug.to_json()]
+    # Always passed: with enabled=False the hook still renders field_sep as join_sep.
+    cmd += ["--caption-aug-json", CaptionAugConfig.from_dict(cfg["caption_aug"]).to_json()]
     if cfg["inpaint_mask_type_probabilities"] is not None:
         cmd += ["--inpaint-mask-probs", json.dumps(list(cfg["inpaint_mask_type_probabilities"]))]
     return cmd + ["--", *train_argv]
@@ -369,13 +368,21 @@ def scan_dataset(cfg: dict) -> dict:
         raise FileNotFoundError(f"data_dir {root} does not exist")
     summary["used_filelist"] = (root / "filelist.txt").exists()
     files = list_audio_files(root)
-    missing_txt, empty_txt, durations = [], [], {}
+    aug = CaptionAugConfig.from_dict(cfg["caption_aug"])
+    missing_txt, empty_txt, bad_trigger, durations = [], [], [], {}
     for f in files:
         txt = f.with_suffix(".txt")  # same rule as train_lora.py:78
         if not txt.exists():
             missing_txt.append(str(f))
-        elif not txt.read_text().strip():
+            continue
+        text = txt.read_text().strip()
+        if not text:
             empty_txt.append(str(f))
+        elif aug.enabled:
+            try:
+                check_trigger(text, aug)
+            except ValueError:
+                bad_trigger.append(str(txt))
     try:
         import soundfile as sf
     except ImportError:
@@ -400,6 +407,7 @@ def scan_dataset(cfg: dict) -> dict:
         n_missing_txt=len(missing_txt),
         empty_txt=empty_txt[:20],
         n_empty_txt=len(empty_txt),
+        n_bad_trigger=len(bad_trigger),
         n_duration_unknown=len(files) - len(durations),
         n_longer_than_window=n_long,  # random-cropped upstream (data/utils.py:42-43)
         n_shorter_than_window=n_short,  # zero-padded + attention-masked (data/utils.py:64-71)
@@ -413,6 +421,11 @@ def scan_dataset(cfg: dict) -> dict:
         raise ValueError(
             f"{len(missing_txt)} clips without .txt and {len(empty_txt)} with an empty caption, e.g. "
             f"{(missing_txt + empty_txt)[:3]}. Upstream would silently replace them with random other clips."
+        )
+    if bad_trigger:
+        raise ValueError(
+            f"{len(bad_trigger)} captions do not start with the trigger field {aug.trigger!r} "
+            f"(field_sep {aug.field_sep!r}), e.g. {bad_trigger[:3]}"
         )
     if n_long:
         msg = (

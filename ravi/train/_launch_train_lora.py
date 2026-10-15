@@ -86,13 +86,15 @@ def main(argv: list[str] | None = None) -> None:
     module = load_train_lora(args.sa3_root)
 
     if args.caption_aug_json:
+        # Installed even when disabled: the hook then only renders field_sep as join_sep,
+        # so the model never sees the separator character.
         cfg = CaptionAugConfig.from_dict(json.loads(args.caption_aug_json))
-        if cfg.enabled:
-            patch_train_lora_module(module, cfg)
-            patch_pre_encoded_dataset(module.PreEncodedDataset, cfg)
-            print(f"[ravi] caption augmentation installed: {cfg.to_json()}", flush=True)
+        patch_train_lora_module(module, cfg)
+        patch_pre_encoded_dataset(module.PreEncodedDataset, cfg)
+        state = "installed" if cfg.enabled else "disabled (field_sep -> join_sep only)"
+        print(f"[ravi] caption augmentation {state}: {cfg.to_json()}", flush=True)
     else:
-        print("[ravi] caption augmentation disabled", flush=True)
+        print("[ravi] caption hook not installed (upstream caption_metadata_fn)", flush=True)
 
     if args.inpaint_mask_probs:
         probs = json.loads(args.inpaint_mask_probs)
