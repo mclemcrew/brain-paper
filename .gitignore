@@ -14,3 +14,4 @@ prepared/
 !listening-test/**/*.wav
 manifests/prepared_audio.parquet
 manifests/chroma_cache.npz
+data/arms/
