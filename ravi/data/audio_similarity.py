@@ -33,10 +33,14 @@ size and the feature parameters.
 The CLI writes ``--out``: every pair with similarity >= ``--threshold`` whose
 two tracks are not already in the same family *before* audio links (``[ALT]``
 refs, duplicate ids, title stems, ``[AKA]`` rule), sorted by similarity.
-With ``--write-links`` those pairs are merged into ``manual_links.json``
-(``{"pairs": [[track_id_a, track_id_b, sim, reason], ...]}``), keeping any
-hand-written entries; :func:`ravi.data.build_manifest.assign_families`
-unions every pair listed there.
+With ``--write-links`` ``manual_links.json`` is regenerated from its
+hand-written entries (any reason not starting with :data:`AUTO_PREFIX`) plus
+those pairs, then filtered by :func:`filter_links`: a link survives if both
+tracks are at least ``--min-clip-s`` (8 s) long, or its similarity is at
+least ``--short-clip-sim`` (0.80), or a title-stem/[ALT]/[AKA] link already
+joins the two tracks. The file is ``{"pairs": [[a, b, sim, reason], ...],
+"dropped": [[a, b, sim, reason, drop_reason], ...]}``;
+:func:`ravi.data.build_manifest.assign_families` unions every kept pair.
 """
 
 from __future__ import annotations
@@ -61,6 +65,8 @@ N_FFT = 4096
 MAX_LAG_S = 3.0
 MIN_OVERLAP_S = 3.0
 THRESHOLD = 0.70
+MIN_CLIP_S = 8.0  # see filter_links
+SHORT_CLIP_SIM = 0.80
 FMIN, FMAX = 65.0, 2000.0
 FEATURE_VERSION = 2
 PARAMS = {"sr": SR, "fps": FPS, "n_fft": N_FFT, "fmin": FMIN, "fmax": FMAX, "version": FEATURE_VERSION}
@@ -205,16 +211,38 @@ def similar_pairs(
 
 # --------------------------------------------------------------------------- manual links
 
+#: Reason prefix of machine-generated links; entries with any other reason are
+#: hand-written and survive regeneration.
+AUTO_PREFIX = "chroma similarity"
+
+
+def auto_reason(threshold: float) -> str:
+    return f"{AUTO_PREFIX} >= {threshold:.2f} (ravi.data.audio_similarity v{FEATURE_VERSION})"
+
 
 def read_links(path: Path) -> list[list]:
+    """The kept ``pairs`` of ``manual_links.json`` (``[]`` if the file is absent)."""
+    return _read(path)[0]
+
+
+def _read(path: Path) -> tuple[list[list], list[list]]:
     if not path.exists():
-        return []
+        return [], []
     data = json.loads(path.read_text())
-    pairs = data.get("pairs", [])
+    pairs, dropped = data.get("pairs", []), data.get("dropped", [])
     for p in pairs:
         if not (isinstance(p, list) and len(p) == 4 and all(isinstance(t, str) for t in p[:2])):
             raise ValueError(f"{path}: malformed pair {p!r}; expected [track_id_a, track_id_b, sim, reason]")
-    return pairs
+    for p in dropped:
+        if not (isinstance(p, list) and len(p) == 5 and all(isinstance(t, str) for t in p[:2])):
+            raise ValueError(f"{path}: malformed dropped pair {p!r}; expected [a, b, sim, reason, drop_reason]")
+    return pairs, dropped
+
+
+def hand_links(path: Path) -> list[list]:
+    """Hand-written entries (kept or dropped) as ``[a, b, sim, reason]``."""
+    pairs, dropped = _read(path)
+    return [list(p) for p in pairs + [d[:4] for d in dropped] if not str(p[3]).startswith(AUTO_PREFIX)]
 
 
 def merge_links(existing: list[list], pairs: pd.DataFrame, reason: str) -> list[list]:
@@ -227,13 +255,53 @@ def merge_links(existing: list[list], pairs: pd.DataFrame, reason: str) -> list[
             continue
         out.append([r.track_id_a, r.track_id_b, float(r.similarity), reason])
         seen.add(key)
-    return sorted(out, key=lambda p: (-(p[2] if p[2] is not None else 0.0), p[0], p[1]))
+    return _sorted(out)
 
 
-def write_links(path: Path, pairs: list[list]) -> None:
+def _sorted(links: list[list]) -> list[list]:
+    return sorted(links, key=lambda p: (-(p[2] if p[2] is not None else 0.0), p[0], p[1]))
+
+
+def filter_links(
+    links: list[list],
+    durations: dict[str, float],
+    base_family: dict[str, int],
+    min_clip_s: float = MIN_CLIP_S,
+    short_clip_sim: float = SHORT_CLIP_SIM,
+) -> tuple[list[list], list[list]]:
+    """Split links into ``(kept, dropped)``.
+
+    A link is kept if both tracks last at least ``min_clip_s``, or its
+    similarity is at least ``short_clip_sim``, or the two tracks are already in
+    one family without audio links (title stem / [ALT] / [AKA] / duplicate id,
+    ``base_family``). Otherwise it is a short clip matching on a generic chord:
+    a 4-6 s stinger that scores >= 0.70 against 6-8 unrelated full-length
+    tracks is a chroma false positive, not an alternate version. Dropped
+    entries are ``[a, b, sim, reason, drop_reason]``.
+    """
+    kept, dropped = [], []
+    for a, b, sim, reason in links:
+        short = min(durations[a], durations[b])
+        sim_v = float(sim) if sim is not None else float("nan")
+        if short >= min_clip_s or sim_v >= short_clip_sim or base_family[a] == base_family[b]:
+            kept.append([a, b, sim, reason])
+        else:
+            dropped.append([a, b, sim, reason,
+                            f"shorter track {short:.1f} s < {min_clip_s:g} s and similarity {sim_v:.3f} < "
+                            f"{short_clip_sim:.2f}, no title-stem/[ALT]/[AKA] link: likely a generic-chord "
+                            f"match of a short clip, not an alternate version"])
+    return _sorted(kept), _sorted(dropped)
+
+
+def write_links(path: Path, pairs: list[list], dropped: list[list] | None = None) -> None:
+    def block(rows: list[list]) -> str:
+        return ",\n".join("    " + json.dumps(p, ensure_ascii=False) for p in rows)
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = ",\n".join("    " + json.dumps(p, ensure_ascii=False) for p in pairs)
-    path.write_text('{\n  "pairs": [\n' + body + "\n  ]\n}\n")
+    text = '{\n  "pairs": [\n' + block(pairs) + "\n  ]"
+    if dropped is not None:
+        text += ',\n  "dropped": [\n' + block(dropped) + "\n  ]"
+    path.write_text(text + "\n}\n")
 
 
 # --------------------------------------------------------------------------- CLI
@@ -247,7 +315,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--cache", type=Path, default=Path("manifests/chroma_cache.npz"))
     ap.add_argument("--out", type=Path, default=Path("manifests/audio_similarity_pairs.csv"))
     ap.add_argument("--threshold", type=float, default=THRESHOLD)
-    ap.add_argument("--write-links", type=Path, default=None, help="merge the pairs into this manual_links.json")
+    ap.add_argument("--write-links", type=Path, default=None,
+                    help="regenerate this manual_links.json: hand-written entries + CSV pairs, filtered")
+    ap.add_argument("--min-clip-s", type=float, default=MIN_CLIP_S,
+                    help="links where a track is shorter than this need --short-clip-sim or a non-audio link")
+    ap.add_argument("--short-clip-sim", type=float, default=SHORT_CLIP_SIM)
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -255,8 +327,14 @@ def main(argv: list[str] | None = None) -> None:
     df = pd.read_parquet(args.manifest)
     feats = load_features(df, args.cache, args.workers)
     sim = pairwise_similarity(feats)
-    families = families_from_manifest(df, manual_links=None)
+    families = np.asarray(families_from_manifest(df, manual_links=None))
     pairs = similar_pairs(df, sim, families, args.threshold)
+    base = dict(zip(df["track_id"], families.tolist()))
+    durations = dict(zip(df["track_id"], df["duration_s"].astype(float)))
+    links = merge_links(hand_links(args.write_links) if args.write_links else [], pairs, auto_reason(args.threshold))
+    kept, dropped = filter_links(links, durations, base, args.min_clip_s, args.short_clip_sim)
+    kept_keys = {frozenset(p[:2]) for p in kept}
+    pairs["link_kept"] = [frozenset((a, b)) in kept_keys for a, b in zip(pairs.track_id_a, pairs.track_id_b)]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     pairs.to_csv(args.out, index=False, quoting=csv.QUOTE_MINIMAL)
 
@@ -266,12 +344,11 @@ def main(argv: list[str] | None = None) -> None:
     print(f"pairs scored {len(allv)}; percentiles 50/99/99.9 {np.percentile(allv, [50, 99, 99.9]).round(3)}")
     if within:
         print(f"within-family (pre-audio) pairs {len(within)}; median {np.nanmedian(within):.3f}")
-    print(f"{len(pairs)} cross-family pairs >= {args.threshold}; wrote {args.out}")
+    print(f"{len(pairs)} cross-family pairs >= {args.threshold} ({int(pairs.link_kept.sum())} pass the "
+          f"short-clip filter); wrote {args.out}")
     if args.write_links:
-        links = merge_links(read_links(args.write_links), pairs,
-                            f"chroma similarity >= {args.threshold:.2f} (ravi.data.audio_similarity v{FEATURE_VERSION})")
-        write_links(args.write_links, links)
-        print(f"{len(links)} links in {args.write_links}")
+        write_links(args.write_links, kept, dropped)
+        print(f"{len(kept)} links kept, {len(dropped)} dropped in {args.write_links}")
 
 
 def _pairs_in(idx: np.ndarray):

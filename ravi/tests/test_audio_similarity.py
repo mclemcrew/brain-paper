@@ -109,3 +109,35 @@ def test_decode_and_cache(tmp_path, monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(f1, f2))
     S = A.pairwise_similarity(f2)
     assert S[0, 1] < 0.5  # A vs C tone
+
+
+def test_filter_links_short_clip_rule():
+    dur = {"long1": 30.0, "long2": 31.0, "sting": 4.0, "sting2": 7.9, "alt": 30.0}
+    base = {"long1": 0, "long2": 1, "sting": 2, "sting2": 3, "alt": 3}  # sting2 + alt share a title/[ALT] family
+    links = [
+        ["long1", "long2", 0.71, "auto"],    # both >= 8 s -> kept
+        ["long1", "sting", 0.79, "auto"],    # short clip, < 0.80, no support -> dropped
+        ["long2", "sting", 0.80, "auto"],    # short clip but >= 0.80 -> kept
+        ["sting2", "alt", 0.72, "auto"],     # short clip, supported by a non-audio link -> kept
+    ]
+    kept, dropped = A.filter_links(links, dur, base, min_clip_s=8.0, short_clip_sim=0.80)
+    assert [p[:2] for p in kept] == [["long2", "sting"], ["sting2", "alt"], ["long1", "long2"]]
+    assert len(dropped) == 1 and dropped[0][:4] == ["long1", "sting", 0.79, "auto"]
+    assert "4.0 s < 8 s" in dropped[0][4]
+    kept2, dropped2 = A.filter_links(links, dur, base, min_clip_s=3.0, short_clip_sim=0.80)
+    assert len(kept2) == 4 and not dropped2
+
+
+def test_regeneration_keeps_hand_entries_and_drops_stale_auto(tmp_path):
+    p = tmp_path / "manual_links.json"
+    A.write_links(
+        p,
+        [["a", "b", 0.9, "listened: same mix"], ["c", "d", 0.75, A.auto_reason(0.7)]],
+        [["e", "f", 0.72, "reviewer flagged", "dropped: short"], ["g", "h", 0.71, A.auto_reason(0.7), "dropped"]],
+    )
+    assert A.read_links(p) == [["a", "b", 0.9, "listened: same mix"], ["c", "d", 0.75, A.auto_reason(0.7)]]
+    # auto entries are regenerated from the CSV, hand entries (kept or dropped) are carried over
+    assert A.hand_links(p) == [["a", "b", 0.9, "listened: same mix"], ["e", "f", 0.72, "reviewer flagged"]]
+    p.write_text('{"pairs": [], "dropped": [["a", "b", 0.7, "r"]]}')
+    with pytest.raises(ValueError):
+        A.read_links(p)
