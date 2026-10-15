@@ -1,4 +1,4 @@
-"""Auto-caption the corpus with an audio-language model (plan Phase 1 step 6).
+r"""Auto-caption the corpus with an audio-language model (plan Phase 1 step 6).
 
 Usage (inside the ``docker/captioner`` image; see its README)::
 
@@ -7,6 +7,13 @@ Usage (inside the ``docker/captioner`` image; see its README)::
         --sr 44100 --out captions/midasheng.jsonl \
         [--model midasheng|qwen-omni] [--limit N] [--track-id ID ...] \
         [--max-words 15] [--batch-size 1] [--resume]
+        [--audio-dir DIR] [--splits manifests/splits.json --split train,val|test]
+
+    # train/val: caption the exact windowed audio make_arms writes; test: the full track
+    python -m ravi.captions.autocaption --audio-dir data/arms/A/{split} --split train,val \
+        --sr 44100 --out captions/midasheng.jsonl --resume
+    python -m ravi.captions.autocaption --prepared-root /data/ravi-corpus/prepared --split test \
+        --sr 44100 --out captions/midasheng_test.jsonl --resume
 
     python -m ravi.captions.autocaption --prefetch [--model qwen-omni]   # weights -> HF_HOME
 
@@ -91,7 +98,10 @@ Audio input constraints
   ``sample_rate: 16000``. Qwen2.5-Omni ``preprocessor_config.json``:
   ``WhisperFeatureExtractor``, ``sampling_rate: 16000``.
 * We read ``{prepared_root}/{sr}/{track_id}.wav`` (stereo, -16 LUFS, <= -1 dBTP, see
-  ``ravi.data.prepare_audio``), average the channels and resample with
+  ``ravi.data.prepare_audio``), or with ``--audio-dir DIR`` ``{DIR}/{track_id}.wav`` (e.g.
+  ``make_arms``' 46.997 s windowed WAVs; ``{split}`` in DIR becomes the track's split; the
+  ``.wav.json`` / ``.window.json`` / ``.txt`` siblings are ignored; the WAV rate must still
+  equal ``--sr``), average the channels and resample with
   ``scipy.signal.resample_poly`` (44100 -> 16000 is up 160 / down 441). No gain change:
   MiDashengLM does no normalisation and the prepared level is well inside full scale.
 * MiDashengLM has no hard maximum length. Its Dasheng encoder splits the patch sequence
@@ -120,18 +130,26 @@ Output
 ------
 ``--out`` is JSONL, one record per captioned track, appended and fsynced line by line::
 
-    {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s"}
+    {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s",
+     "audio_source", "audio_dir", "split"}
 
 ``model`` is the HF repo id, ``audio_seconds`` the length fed to the model (after any
-crop), ``elapsed_s`` the wall time of load + inference + post-processing (a batch's time
-divided by its size; model loading excluded). Failures are appended to
+crop), ``audio_source`` ``prepared`` or ``audio_dir``, ``audio_dir`` the directory the WAV
+was read from, ``split`` the track's split when ``--split`` is given, ``elapsed_s`` the
+wall time of load + inference + post-processing (a batch's time divided by its size; model
+loading excluded). Failures are appended to
 ``{out_dir}/_failures.jsonl`` (``--failures``) with stage and error; they are retried on
-the next ``--resume``. ``{out}.meta.json`` records model id, revision, prompt and
-decoding settings; ``--resume`` refuses to continue a file made with different ones.
+the next ``--resume``. ``{out}.meta.json`` records model id, revision, prompt,
+decoding settings, ``audio_source`` / ``audio_dir`` (as given, ``{split}`` unexpanded), the
+splits captioned so far and ``audio_seconds`` per track; ``--resume`` refuses to continue a
+file made with different settings or a different audio source (records are checked too), so
+windowed and full-track captions can never share a file. Captioning train then val into one
+file with the same ``--audio-dir .../{split}`` template is allowed.
 An existing non-empty ``--out`` without ``--resume`` is an error. On ``--resume`` a torn
 last line (crash mid-write) is cut off before appending.
 
-Selection: manifest order, then ``--track-id`` (subset, in the given order), then
+Selection: manifest order, then ``--split`` (tracks of those splits in ``--splits``; split ids
+missing from the manifest are an error), then ``--track-id`` (subset, in the given order), then
 ``--limit N`` (first N of that), then ``--resume`` skips ids already in ``--out``. So
 ``--limit 3`` is always the same three tracks and re-running it with ``--resume`` is a
 no-op.
@@ -522,10 +540,18 @@ def append_jsonl(path: Path, rec: dict) -> None:
 
 
 #: Keys of the meta sidecar that must match for --resume to continue a file.
-META_KEYS = ("model", "revision", "prompt", "max_words", "max_new_tokens", "max_audio_seconds", "sr")
+META_KEYS = (
+    "model", "revision", "prompt", "max_words", "max_new_tokens", "max_audio_seconds", "sr",
+    "audio_source", "audio_dir",
+)
+#: Values assumed for keys missing from a meta file written before they existed.
+META_DEFAULTS = {"audio_source": "prepared", "audio_dir": None}
 
 
-def run_meta(backend: Backend, prompt: str, max_words: int, sr: int, max_audio_s: float | None) -> dict:
+def run_meta(
+    backend: Backend, prompt: str, max_words: int, sr: int, max_audio_s: float | None,
+    audio_source: str = "prepared", audio_dir: str | None = None, splits: list[str] | None = None,
+) -> dict:
     meta = {
         "model": backend.hf_id,
         "model_key": backend.name,
@@ -537,6 +563,9 @@ def run_meta(backend: Backend, prompt: str, max_words: int, sr: int, max_audio_s
         "model_sample_rate": backend.sample_rate,
         "max_audio_seconds": max_audio_s,
         "sr": sr,
+        "audio_source": audio_source,
+        "audio_dir": audio_dir,
+        "splits": splits,
     }
     try:
         import importlib.metadata as md
@@ -548,16 +577,55 @@ def run_meta(backend: Backend, prompt: str, max_words: int, sr: int, max_audio_s
     return meta
 
 
+def write_meta(meta_path: Path, meta: dict, out: Path) -> None:
+    """Write the sidecar atomically, with the per-track ``audio_seconds`` of every record in ``out``."""
+    meta = dict(meta)
+    meta["audio_seconds"] = {r["track_id"]: r.get("audio_seconds") for r in read_jsonl(out)}
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, meta_path)
+
+
 # --------------------------------------------------------------------------- driver
 
 
-def select_tracks(manifest_ids: Sequence[str], track_ids: Sequence[str] | None, limit: int | None) -> list[str]:
+SPLIT_NAMES = ("train", "val", "test")
+
+
+def load_splits(path: Path, names: Sequence[str]) -> dict[str, str]:
+    """``{track_id: split}`` for the requested splits of a ``ravi.data.splits`` JSON."""
+    bad = [n for n in names if n not in SPLIT_NAMES]
+    if bad or not names:
+        raise ValueError(f"--split must be a comma list of {SPLIT_NAMES}, got {list(names)}")
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: dict[str, str] = {}
+    for n in names:
+        if n not in doc:
+            raise KeyError(f"{path} has no split {n!r}")
+        for t in doc[n]:
+            if t in out and out[t] != n:
+                raise ValueError(f"{path}: track {t!r} is in both {out[t]!r} and {n!r}")
+            out[t] = n
+    return out
+
+
+def select_tracks(
+    manifest_ids: Sequence[str], track_ids: Sequence[str] | None, limit: int | None,
+    split_of: dict[str, str] | None = None,
+) -> list[str]:
     ids = list(dict.fromkeys(manifest_ids))
+    if split_of is not None:
+        known = set(ids)
+        unknown = [t for t in split_of if t not in known]
+        if unknown:
+            raise KeyError(f"{len(unknown)} split track_ids not in manifest, e.g. {unknown[:3]}")
+        ids = [t for t in ids if t in split_of]
     if track_ids:
         known = set(ids)
         unknown = [t for t in track_ids if t not in known]
         if unknown:
-            raise KeyError(f"--track-id not in manifest: {unknown}")
+            where = "the selected splits" if split_of is not None else "manifest"
+            raise KeyError(f"--track-id not in {where}: {unknown}")
         ids = list(dict.fromkeys(track_ids))
     if limit is not None:
         ids = ids[:limit]
@@ -572,7 +640,7 @@ def _batches(xs: list, n: int):
 @dataclass
 class RunConfig:
     manifest: Path
-    prepared_root: Path
+    prepared_root: Path | None
     sr: int
     out: Path
     failures: Path | None = None
@@ -585,6 +653,11 @@ class RunConfig:
     resume: bool = False
     max_audio_seconds: float | None = None
     device: str | None = None
+    #: Read ``{audio_dir}/{track_id}.wav`` instead of ``{prepared_root}/{sr}/...``. ``{split}``
+    #: in it is replaced by the track's split (needs ``split``), e.g. ``data/arms/A/{split}``.
+    audio_dir: str | Path | None = None
+    splits_path: Path = Path("manifests/splits.json")
+    split: list[str] | None = None
 
 
 def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
@@ -603,8 +676,23 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
     if out.exists() and out.stat().st_size > 0 and not cfg.resume:
         raise FileExistsError(f"{out} exists; pass --resume to continue it or remove it")
 
+    audio_source = "audio_dir" if cfg.audio_dir is not None else "prepared"
+    audio_dir = str(cfg.audio_dir) if cfg.audio_dir is not None else None
+    if audio_dir is not None and "{split}" in audio_dir and not cfg.split:
+        raise ValueError("--audio-dir contains {split} but no --split was given")
+    if audio_dir is None and cfg.prepared_root is None:
+        raise ValueError("need --prepared-root or --audio-dir")
+    split_of = load_splits(cfg.splits_path, cfg.split) if cfg.split else None
+
     manifest = pd.read_parquet(cfg.manifest, columns=["track_id"])
-    ids = select_tracks(manifest["track_id"].tolist(), cfg.track_ids, cfg.limit)
+    ids = select_tracks(manifest["track_id"].tolist(), cfg.track_ids, cfg.limit, split_of)
+
+    def input_dir(tid: str) -> Path:
+        if audio_dir is None:
+            return Path(cfg.prepared_root) / str(cfg.sr)
+        if "{split}" in audio_dir:
+            return Path(audio_dir.replace("{split}", split_of[tid]))
+        return Path(audio_dir)
 
     spec = SPECS[cfg.model]
     max_audio_s = cfg.max_audio_seconds if cfg.max_audio_seconds is not None else spec.max_audio_s
@@ -616,7 +704,9 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
         "model": spec.hf_id, "revision": cfg.revision or spec.revision, "prompt": prompt,
         "max_words": cfg.max_words, "max_new_tokens": MAX_NEW_TOKENS,
         "max_audio_seconds": max_audio_s, "sr": cfg.sr,
+        "audio_source": audio_source, "audio_dir": audio_dir,
     }
+    old_meta: dict = {}
     done: set[str] = set()
     if cfg.resume and out.exists():
         repair_torn_tail(out)
@@ -625,9 +715,14 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
         other = sorted({r.get("model") for r in recs} - {spec.hf_id})
         if other:
             raise ValueError(f"{out} holds captions from {other}, not {spec.hf_id}")
+        sources = sorted({r.get("audio_source", "prepared") for r in recs} - {audio_source})
+        if sources:
+            raise ValueError(f"{out} holds captions of {sources} audio; this run reads {audio_source!r} "
+                             "(windowed and full-track captions must go to separate files)")
         if meta_path.exists():
-            old = json.loads(meta_path.read_text(encoding="utf-8"))
-            diff = {k: (old.get(k), expect[k]) for k in META_KEYS if old.get(k) != expect[k]}
+            old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            old = {k: old_meta.get(k, META_DEFAULTS.get(k)) for k in META_KEYS}
+            diff = {k: (old[k], expect[k]) for k in META_KEYS if old[k] != expect[k]}
             if diff:
                 raise ValueError(f"--resume with different settings than {meta_path}: {diff}")
     pending = [t for t in ids if t not in done]
@@ -642,8 +737,9 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
     if backend is None:
         backend = load_backend(cfg.model, cfg.revision, cfg.device)
     out.parent.mkdir(parents=True, exist_ok=True)
-    meta = run_meta(backend, prompt, cfg.max_words, cfg.sr, max_audio_s)
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    splits_done = sorted(set(old_meta.get("splits") or []) | set(cfg.split or []), key=SPLIT_NAMES.index) or None
+    meta = run_meta(backend, prompt, cfg.max_words, cfg.sr, max_audio_s, audio_source, audio_dir, splits_done)
+    write_meta(meta_path, meta, out)
 
     def fail(tid: str, stage: str, err: BaseException | str, raw: str | None = None) -> None:
         summary["failed"] += 1
@@ -667,13 +763,14 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
             log.warning("batch of %d failed (%s: %s); retrying one by one", len(items), type(e).__name__, e)
             return [r for it in items for r in generate([it])]
 
-    sr_dir = cfg.prepared_root / str(cfg.sr)
     for batch in _batches(pending, cfg.batch_size):
         t0 = time.perf_counter()
         loaded: list[LoadedAudio] = []
         for tid in batch:
             try:
-                y, src_s, fed_s = load_track_audio(sr_dir / f"{tid}.wav", cfg.sr, backend.sample_rate, max_audio_s)
+                y, src_s, fed_s = load_track_audio(
+                    input_dir(tid) / f"{tid}.wav", cfg.sr, backend.sample_rate, max_audio_s
+                )
             except Exception as e:
                 fail(tid, "load", e)
                 continue
@@ -705,9 +802,13 @@ def run(cfg: RunConfig, backend: Backend | None = None) -> dict:
                 "n_words": pp.n_words,
                 "audio_seconds": round(it.audio_seconds, 3),
                 "elapsed_s": round(per_item, 3),
+                "audio_source": audio_source,
+                "audio_dir": str(input_dir(it.track_id)),
+                "split": split_of.get(it.track_id) if split_of else None,
             })
             summary["ok"] += 1
             log.info("%s: %s", it.track_id, pp.caption)
+    write_meta(meta_path, meta, out)
     log.info("done: %s", summary)
     return summary
 
@@ -716,6 +817,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m ravi.captions.autocaption", description=__doc__.split("\n")[0])
     p.add_argument("--manifest", type=Path, default=Path("manifests/tracks.parquet"))
     p.add_argument("--prepared-root", type=Path, help="contains {sr}/{track_id}.wav")
+    p.add_argument("--audio-dir", default=None,
+                   help="read {DIR}/{track_id}.wav instead (e.g. make_arms' windowed WAVs); "
+                        "'{split}' in DIR is replaced by each track's split, e.g. data/arms/A/{split}")
+    p.add_argument("--splits", type=Path, default=Path("manifests/splits.json"), dest="splits_path")
+    p.add_argument("--split", default=None, help="comma list, e.g. train,val or test (default: whole manifest)")
     p.add_argument("--sr", type=int, default=44100, help="which prepared rate to read (default 44100)")
     p.add_argument("--out", type=Path, help="JSONL output, e.g. captions/midasheng.jsonl")
     p.add_argument("--failures", type=Path, default=None, help="default: {out dir}/_failures.jsonl")
@@ -741,7 +847,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.prefetch:
         prefetch(args.model, args.revision)
         return 0
-    missing = [f for f in ("prepared_root", "out") if getattr(args, f) is None]
+    missing = [f for f in ("out",) if getattr(args, f) is None]
+    if args.prepared_root is None and args.audio_dir is None:
+        missing.append("prepared_root (or --audio-dir)")
     if missing:
         build_parser().error("required: " + ", ".join("--" + m.replace("_", "-") for m in missing))
     cfg = RunConfig(
@@ -749,6 +857,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         failures=args.failures, model=args.model, revision=args.revision, limit=args.limit,
         track_ids=args.track_ids, max_words=args.max_words, batch_size=args.batch_size,
         resume=args.resume, max_audio_seconds=args.max_audio_seconds, device=args.device,
+        audio_dir=args.audio_dir, splits_path=args.splits_path,
+        split=[x.strip() for x in args.split.split(",") if x.strip()] if args.split else None,
     )
     summary = run(cfg)
     return 0 if summary["failed"] == 0 else 1

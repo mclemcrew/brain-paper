@@ -205,7 +205,10 @@ def test_run_writes_schema_and_prompt(corpus: Path):
     assert s == {"selected": 2, "skipped": 0, "ok": 2, "failed": 0}
     recs = _records(corpus / "captions" / "midasheng.jsonl")
     assert [r["track_id"] for r in recs] == IDS[:2]
-    assert set(recs[0]) == {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s"}
+    assert set(recs[0]) == {"track_id", "caption", "raw", "model", "n_words", "audio_seconds", "elapsed_s",
+                            "audio_source", "audio_dir", "split"}
+    assert recs[0]["audio_source"] == "prepared" and recs[0]["split"] is None
+    assert recs[0]["audio_dir"] == str(corpus / "prepared" / "44100")
     assert recs[0]["caption"] == "upbeat funk with slap bass, 1 s"
     assert recs[0]["raw"].startswith('"Upbeat funk at 120 BPM')
     assert recs[1]["audio_seconds"] == pytest.approx(2.0) and recs[0]["model"] == ac.MIDASHENG_ID
@@ -214,6 +217,8 @@ def test_run_writes_schema_and_prompt(corpus: Path):
     assert be.lengths == [16000, 32000]  # 44.1 kHz stereo -> 16 kHz mono
     meta = json.loads((corpus / "captions" / "midasheng.jsonl.meta.json").read_text())
     assert meta["revision"] == ac.MIDASHENG_REVISION and meta["prompt"] == ac.build_prompt(15)
+    assert meta["audio_source"] == "prepared" and meta["audio_dir"] is None
+    assert meta["audio_seconds"] == {IDS[0]: 1.0, IDS[1]: 2.0}
 
 
 def test_resume_skips_done_and_limit_is_stable(corpus: Path):
@@ -330,3 +335,117 @@ def test_qwen_spec_caps_audio_at_300s():
     assert ac.SPECS["qwen-omni"].max_audio_s == 300.0
     assert ac.SPECS["midasheng"].max_audio_s is None
     assert ac.SPECS["midasheng"].sample_rate == ac.SPECS["qwen-omni"].sample_rate == 16000
+
+
+# ------------------------------------------------------------------ --audio-dir / --split
+
+SPLITS = {"train": [IDS[0], IDS[2]], "val": [IDS[1]], "test": [IDS[3]], "seed": 1, "criteria": {}}
+
+
+@pytest.fixture
+def arms(corpus: Path):
+    """splits.json + make_arms-style windowed dirs data/arms/A/{split}/ (0.5 s WAVs + sidecars)."""
+    (corpus / "splits.json").write_text(json.dumps(SPLITS))
+    for split in ("train", "val"):
+        d = corpus / "arms" / "A" / split
+        d.mkdir(parents=True)
+        for t in SPLITS[split]:
+            sf.write(d / f"{t}.wav", np.zeros((22050, 2), np.float32), 44100, subtype="FLOAT")
+            (d / f"{t}.wav.json").write_text("{}")
+            (d / f"{t}.window.json").write_text('{"start": 3.0}')
+            (d / f"{t}.txt").write_text("rvkr")
+    return corpus
+
+
+def test_split_selection_full_track_test_split(arms: Path):
+    be = FakeBackend()
+    ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["test"]), backend=be)
+    recs = _records(arms / "captions" / "midasheng.jsonl")
+    assert [(r["track_id"], r["split"], r["audio_source"]) for r in recs] == [(IDS[3], "test", "prepared")]
+    assert recs[0]["audio_seconds"] == pytest.approx(4.0)  # full prepared track
+
+
+def test_audio_dir_split_template_reads_windowed_wavs(arms: Path):
+    be = FakeBackend()
+    tmpl = str(arms / "arms" / "A" / "{split}")
+    s = ac.run(_cfg(arms, prepared_root=None, audio_dir=tmpl, splits_path=arms / "splits.json",
+                    split=["train", "val"]), backend=be)
+    assert s == {"selected": 3, "skipped": 0, "ok": 3, "failed": 0}
+    recs = _records(arms / "captions" / "midasheng.jsonl")
+    assert [r["track_id"] for r in recs] == IDS[:3]  # manifest order
+    assert [r["split"] for r in recs] == ["train", "val", "train"]
+    assert all(r["audio_source"] == "audio_dir" and r["audio_seconds"] == 0.5 for r in recs)
+    assert recs[1]["audio_dir"] == str(arms / "arms" / "A" / "val")
+    assert be.lengths == [8000, 8000, 8000]  # the windowed 0.5 s WAVs, not the prepared ones
+    meta = json.loads((arms / "captions" / "midasheng.jsonl.meta.json").read_text())
+    assert meta["audio_source"] == "audio_dir" and meta["audio_dir"] == tmpl
+    assert meta["splits"] == ["train", "val"]
+    assert meta["audio_seconds"] == {t: 0.5 for t in IDS[:3]}
+
+
+def test_audio_dir_train_then_val_resume_same_file(arms: Path):
+    tmpl = str(arms / "arms" / "A" / "{split}")
+    kw = dict(prepared_root=None, audio_dir=tmpl, splits_path=arms / "splits.json")
+    ac.run(_cfg(arms, split=["train"], **kw), backend=FakeBackend())
+    ac.run(_cfg(arms, split=["val"], resume=True, **kw), backend=FakeBackend())
+    recs = _records(arms / "captions" / "midasheng.jsonl")
+    assert sorted(r["track_id"] for r in recs) == sorted(IDS[:3])
+    meta = json.loads((arms / "captions" / "midasheng.jsonl.meta.json").read_text())
+    assert meta["splits"] == ["train", "val"] and len(meta["audio_seconds"]) == 3
+
+
+def test_resume_refuses_mixing_windowed_and_full_track(arms: Path):
+    tmpl = str(arms / "arms" / "A" / "{split}")
+    ac.run(_cfg(arms, prepared_root=None, audio_dir=tmpl, splits_path=arms / "splits.json", split=["train"]),
+           backend=FakeBackend())
+    with pytest.raises(ValueError, match="windowed and full-track"):
+        ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["test"], resume=True), backend=FakeBackend())
+    # Same refusal from the records alone (meta sidecar lost).
+    (arms / "captions" / "midasheng.jsonl.meta.json").unlink()
+    with pytest.raises(ValueError, match="separate files"):
+        ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["test"], resume=True), backend=FakeBackend())
+
+
+def test_resume_refuses_other_audio_dir(arms: Path):
+    kw = dict(prepared_root=None, splits_path=arms / "splits.json", split=["train"])
+    ac.run(_cfg(arms, audio_dir=str(arms / "arms" / "A" / "{split}"), **kw), backend=FakeBackend())
+    with pytest.raises(ValueError, match="audio_dir"):
+        ac.run(_cfg(arms, audio_dir=str(arms / "arms" / "B" / "{split}"), resume=True, **kw), backend=FakeBackend())
+
+
+def test_audio_dir_plain_and_wrong_rate(arms: Path):
+    d = arms / "arms" / "A" / "train"
+    sf.write(d / f"{IDS[2]}.wav", np.zeros((24000, 2), np.float32), 48000)  # not --sr 44100
+    be = FakeBackend()
+    s = ac.run(_cfg(arms, prepared_root=None, audio_dir=d, track_ids=[IDS[0], IDS[2]]), backend=be)
+    assert s["ok"] == 1 and s["failed"] == 1
+    f = _records(arms / "captions" / "_failures.jsonl")[0]
+    assert f["track_id"] == IDS[2] and f["stage"] == "load" and "sample rate" in f["error"]
+
+
+def test_split_errors(arms: Path):
+    with pytest.raises(ValueError, match="no --split"):
+        ac.run(_cfg(arms, audio_dir=str(arms / "arms" / "A" / "{split}")), backend=FakeBackend())
+    with pytest.raises(ValueError, match="--split must be"):
+        ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["dev"]), backend=FakeBackend())
+    with pytest.raises(KeyError, match="selected splits"):
+        ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["test"], track_ids=[IDS[0]]),
+               backend=FakeBackend())
+    (arms / "splits.json").write_text(json.dumps({**SPLITS, "test": ["ghost"]}))
+    with pytest.raises(KeyError, match="not in manifest"):
+        ac.run(_cfg(arms, splits_path=arms / "splits.json", split=["test"]), backend=FakeBackend())
+    (arms / "splits.json").write_text(json.dumps({**SPLITS, "val": [IDS[0]]}))
+    with pytest.raises(ValueError, match="both"):
+        ac.load_splits(arms / "splits.json", ["train", "val"])
+
+
+def test_cli_audio_dir_and_split(corpus: Path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ac, "run", lambda cfg: seen.setdefault("cfg", cfg) and {"failed": 0})
+    rc = ac.main(["--audio-dir", "data/arms/A/{split}", "--splits", "manifests/splits.json",
+                  "--split", "train, val", "--out", str(corpus / "c.jsonl")])
+    cfg = seen["cfg"]
+    assert rc == 0 and cfg.prepared_root is None and cfg.audio_dir == "data/arms/A/{split}"
+    assert cfg.split == ["train", "val"] and cfg.splits_path == Path("manifests/splits.json")
+    with pytest.raises(SystemExit):
+        ac.main(["--out", str(corpus / "c.jsonl")])  # neither --prepared-root nor --audio-dir
