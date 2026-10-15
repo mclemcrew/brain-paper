@@ -15,3 +15,5 @@ prepared/
 manifests/prepared_audio.parquet
 manifests/chroma_cache.npz
 data/arms/
+runs_local/
+structure/
