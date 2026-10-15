@@ -15,17 +15,27 @@ matched on the ``track_id`` field. Outputs (next to ``--out``):
 * ``<stem>_summary.csv``   aggregated metrics
 * ``<stem>_per_label.csv`` pooled per-class precision/recall (``--per-label``)
 
+Both documents are checked with :func:`ravi.structure.schema.validate` first
+(unsorted or overlapping segments raise ``ValueError``).
+
 Per track, the human segmentation is the reference and defines the evaluated
-span ``[0, T]`` with ``T`` = end of the last human segment. The estimate is
-cropped to ``[0, T]``; if it starts after 0 or stops before ``T`` by at most
-:data:`EDGE_SNAP_S` its first/last segment is stretched to the edge, otherwise
-an ``ignore`` padding segment is inserted (same rule for the reference start).
-Interior gaps in a segmentation are filled with ``ignore`` padding.
+span ``[T0, T1]``: its *labelled extent*. Leading and trailing ``unlabeled``
+segments (audio the annotator did not label, e.g. a 1 s head or an early stop)
+are stripped, so ``T0`` is the start of the first labelled segment and ``T1``
+the end of the last one; interior ``unlabeled`` segments become
+:data:`label_map.PAD_LABEL`. Both segmentations are shifted by ``-T0`` and the
+estimate is cropped to the span; if it starts after the span start or stops
+before its end by at most :data:`EDGE_SNAP_S` its first/last segment is
+stretched to the edge, otherwise an ``ignore`` padding segment is inserted.
+Interior gaps in a segmentation are filled with ``ignore`` padding. A
+reference with no labelled segment is skipped (``skip_reason = "empty
+reference"``), as is an estimate with no segments (``"empty estimate"``); both
+are counted in the report and excluded from the aggregates.
 
 Metrics (``mir_eval.segment``, verified against mir_eval 0.8.2):
 
 * ``hr05_*``, ``hr3_*``   boundary hit rate P/R/F at 0.5 s and 3 s,
-  ``detection(trim=False)``: includes the trivial boundaries at 0 and T.
+  ``detection(trim=False)``: includes the trivial boundaries at T0 and T1.
 * ``hr05t_*``, ``hr3t_*`` same with ``trim=True`` (first and last boundary
   removed from both sides). Tracks whose *reference* has no interior boundary
   (single-segment tracks) get NaN and are excluded from aggregates. If the
@@ -33,6 +43,9 @@ Metrics (``mir_eval.segment``, verified against mir_eval 0.8.2):
   convention applies (P = R = F = 0).
 * ``pw_*``                pairwise frame-clustering P/R/F at 0.1 s frames on
   the raw labels (tool vocabulary vs human vocabulary; label identity only).
+  Same formula and frame sampling as ``mir_eval.segment.pairwise``, except
+  that frames labelled ``unlabeled`` or :data:`label_map.PAD_LABEL` on either
+  side are dropped instead of forming a cluster of their own.
 * ``acc_coarse``, ``acc_fine`` frame-level label accuracy at
   :data:`FRAME_HZ` Hz (frame centres) after mapping both sides with the
   pre-registered :mod:`ravi.structure.label_map`; frames where either side is
@@ -58,6 +71,7 @@ import numpy as np
 
 from ravi.structure import label_map as lm
 from ravi.structure import schema
+from ravi.structure.labels import UNLABELED
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +82,8 @@ EDGE_SNAP_S = 1.0
 MIN_SEG_S = 1e-3
 N_BOOT = 10_000
 SEED = 0
+#: Raw labels meaning "no annotation here": never a cluster, never scored.
+NO_LABEL = frozenset({UNLABELED, lm.PAD_LABEL})
 
 PRF = ("p", "r", "f")
 METRICS: list[str] = (
@@ -130,6 +146,67 @@ def align_to_span(
     return intervals, [lab for _, _, lab in segs]
 
 
+def labelled_extent(
+    segments: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], float, float] | None:
+    """Strip leading/trailing ``unlabeled`` segments; interior ones -> PAD.
+
+    Returns ``(segments, t0, t1)`` with ``[t0, t1]`` the labelled extent, or
+    ``None`` if nothing is labelled.
+    """
+    segs = [dict(s) for s in segments]
+    is_lab = [str(s["label"]).strip().lower() not in NO_LABEL for s in segs]
+    if not any(is_lab):
+        return None
+    i0 = is_lab.index(True)
+    i1 = len(is_lab) - 1 - is_lab[::-1].index(True)
+    core = segs[i0 : i1 + 1]
+    for s, lab in zip(core, is_lab[i0 : i1 + 1]):
+        if not lab:
+            s["label"] = lm.PAD_LABEL
+    return core, float(core[0]["start"]), max(float(s["end"]) for s in core)
+
+
+def _shift(segments: Sequence[Mapping[str, Any]], t0: float) -> list[dict[str, Any]]:
+    return [{**s, "start": float(s["start"]) - t0, "end": float(s["end"]) - t0} for s in segments]
+
+
+def pairwise_ignoring(
+    ref_int: np.ndarray,
+    ref_lab: Sequence[str],
+    est_int: np.ndarray,
+    est_lab: Sequence[str],
+    frame_size: float = PAIRWISE_FRAME_S,
+) -> tuple[float, float, float]:
+    """``mir_eval.segment.pairwise`` with :data:`NO_LABEL` frames dropped.
+
+    Frames are sampled exactly as mir_eval does; a frame is kept only if
+    neither side labels it ``unlabeled``/PAD. Pair counts come from the
+    contingency table (identical to mir_eval's agreement matrices). NaN if
+    fewer than two frames survive or a side has no agreeing pair.
+    """
+    _, y_ref = mir_eval.util.intervals_to_samples(ref_int, list(ref_lab), sample_size=frame_size)
+    _, y_est = mir_eval.util.intervals_to_samples(est_int, list(est_lab), sample_size=frame_size)
+    n = min(len(y_ref), len(y_est))
+    keep = [i for i in range(n) if y_ref[i] not in NO_LABEL and y_est[i] not in NO_LABEL]
+    nan3 = (float("nan"),) * 3
+    if len(keep) < 2:
+        return nan3
+    r = np.asarray(mir_eval.util.index_labels([y_ref[i] for i in keep])[0])
+    e = np.asarray(mir_eval.util.index_labels([y_est[i] for i in keep])[0])
+
+    def n_pairs(counts: np.ndarray) -> float:
+        counts = counts.astype(np.int64)
+        return float((counts * (counts - 1)).sum() / 2)
+
+    n_ref, n_est = n_pairs(np.bincount(r)), n_pairs(np.bincount(e))
+    n_match = n_pairs(np.bincount(r * (int(e.max()) + 1) + e))
+    if n_ref == 0 or n_est == 0:
+        return nan3
+    p, rc = n_match / n_est, n_match / n_ref
+    return p, rc, float(mir_eval.util.f_measure(p, rc))
+
+
 def frame_labels(intervals: np.ndarray, labels: Sequence[str], t_end: float, hz: float = FRAME_HZ) -> list[str]:
     """Label at each frame centre ``(i + 0.5) / hz`` for frames inside ``[0, t_end)``."""
     n = int(math.floor(t_end * hz + 1e-9))
@@ -166,21 +243,29 @@ def evaluate_track(
     ref_doc: Mapping[str, Any], est_doc: Mapping[str, Any], tool: str, ref_tool: str = "human"
 ) -> dict[str, Any]:
     """All metrics for one track. ``tool`` names the estimate's vocabulary."""
+    schema.validate(ref_doc)
+    schema.validate(est_doc)
     ref_segs = lm.preprocess_segments(list(ref_doc["segments"]), ref_tool)
     est_segs = lm.preprocess_segments(list(est_doc["segments"]), tool)
     row: dict[str, Any] = {"track_id": ref_doc["track_id"]}
-    if not ref_segs:
+    extent = labelled_extent(ref_segs)
+    if extent is None or not est_segs:
         row.update({m: float("nan") for m in METRICS})
-        row["skip_reason"] = "empty reference"
+        row.update(n_frames_coarse=0, n_frames_fine=0, _pairs={})
+        row["skip_reason"] = "empty reference" if extent is None else "empty estimate"
         return row
-    t_end = max(float(s["end"]) for s in ref_segs)
-    ref_int, ref_lab = align_to_span(ref_segs, t_end)
-    est_int, est_lab = align_to_span(est_segs, t_end)
+    ref_core, t0, t1 = extent
+    t_end = t1 - t0
+    ref_int, ref_lab = align_to_span(_shift(ref_core, t0), t_end)
+    est_int, est_lab = align_to_span(_shift(est_segs, t0), t_end)
+    est_lab = [lab if lab == lm.PAD_LABEL else lm.normalize_label(lab, tool) for lab in est_lab]
 
     ref_b = mir_eval.util.intervals_to_boundaries(ref_int)
     est_b = mir_eval.util.intervals_to_boundaries(est_int)
     row.update(
         duration=t_end,
+        span_start=t0,
+        span_end=t1,
         n_ref_segments=len(ref_lab),
         n_est_segments=len(est_lab),
         n_ref_interior_bounds=max(0, len(ref_b) - 2),
@@ -204,7 +289,7 @@ def evaluate_track(
         row["skip_reason"] = "no interior reference boundary (trimmed HR = NaN)"
 
     if t_end >= 2 * PAIRWISE_FRAME_S:
-        p, r, f = mir_eval.segment.pairwise(ref_int, ref_lab, est_int, est_lab, frame_size=PAIRWISE_FRAME_S)
+        p, r, f = pairwise_ignoring(ref_int, ref_lab, est_int, est_lab, PAIRWISE_FRAME_S)
     else:
         p = r = f = float("nan")
     row.update(pw_p=p, pw_r=r, pw_f=f)
@@ -322,6 +407,8 @@ def render_markdown(
         f"- Tracks evaluated: {counts['n_eval']} (human: {counts['n_human']}, {tool}: {counts['n_tool']}; "
         f"missing in {tool}: {counts['missing_tool']}, {tool}-only: {counts['missing_human']})",
         f"- Single-segment reference tracks (excluded from trimmed HR): {counts['n_no_interior']}",
+        f"- Skipped (all metrics NaN): empty reference {counts.get('n_empty_reference', 0)}, "
+        f"empty {tool} estimate {counts.get('n_empty_estimate', 0)}",
         f"- Label map fingerprint: `{lm.fingerprint()}`; mir_eval {mir_eval.__version__}; "
         f"frames {FRAME_HZ:g} Hz; bootstrap {n_boot} resamples, seed {SEED}; edge snap {EDGE_SNAP_S:g} s",
         "",
@@ -387,7 +474,9 @@ def run(
         "n_tool": len(est),
         "missing_tool": len(set(human) - set(est)),
         "missing_human": len(set(est) - set(human)),
-        "n_no_interior": sum(1 for r in rows if r.get("n_ref_interior_bounds", 0) == 0),
+        "n_no_interior": sum(1 for r in rows if r.get("n_ref_interior_bounds", -1) == 0),
+        "n_empty_reference": sum(1 for r in rows if r["skip_reason"] == "empty reference"),
+        "n_empty_estimate": sum(1 for r in rows if r["skip_reason"] == "empty estimate"),
     }
     label_rows = confusions = None
     if per_label_report:
@@ -402,7 +491,7 @@ def run(
     out.write_text(render_markdown(tool, summary, counts, label_rows, confusions, n_boot))
     stem = out.with_suffix("")
     track_fields = [
-        "track_id", "duration", "n_ref_segments", "n_est_segments", "n_ref_interior_bounds",
+        "track_id", "duration", "span_start", "span_end", "n_ref_segments", "n_est_segments", "n_ref_interior_bounds",
         "n_est_interior_bounds", *METRICS, "n_frames_coarse", "n_frames_fine", "skip_reason",
     ]
     _write_csv(stem.with_suffix(".csv"), rows, track_fields)

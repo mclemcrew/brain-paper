@@ -46,8 +46,11 @@ def test_shift_one_second():
         assert row[f"hr3_{m}"] == 1.0
         # untrimmed: only 0 and 40 s hit at 0.5 s -> 2 of 5 boundaries
         assert row[f"hr05_{m}"] == pytest.approx(2 / 5)
-    # 1 s of every 10 s section is mislabelled for 3 of 4 boundaries' worth
-    assert row["acc_coarse"] < 1.0
+    # 400 frames; ref|est disagree in [10,11) verse|intro, [20,21) chorus|verse,
+    # [30,31) outro|chorus. Coarse: verse/chorus are both body -> 20 wrong.
+    assert row["acc_coarse"] == pytest.approx(380 / 400)
+    assert row["acc_fine"] == pytest.approx(370 / 400)
+    assert row["n_frames_coarse"] == 400
 
 
 # --- label map ----------------------------------------------------------------
@@ -222,3 +225,87 @@ def test_bootstrap_ci_deterministic():
     lo, hi = sev.bootstrap_ci(vals, 1000, 0)
     assert (lo, hi) == sev.bootstrap_ci(vals, 1000, 0)
     assert lo <= np.mean([0.1, 0.5, 0.9, 0.7]) <= hi
+
+
+# --- unlabeled head / tail / interior, empty and invalid docs ---------------------
+
+
+PERFECT = [(0, 10, "intro"), (10, 20, "verse"), (20, 30, "chorus"), (30, 40, "outro")]
+
+
+def test_unlabeled_head_does_not_penalise_perfect_tool():
+    # reviewer's case: the annotator started at 1 s; a perfect tool must still score 1.0
+    ref = doc([(0, 1, "unlabeled"), (1, 10, "intro"), (10, 20, "verse"), (20, 30, "chorus"), (30, 40, "outro")])
+    row = sev.evaluate_track(ref, doc(PERFECT, tool="songformer"), "songformer")
+    for m in sev.METRICS:
+        assert row[m] == pytest.approx(1.0), m
+    assert (row["span_start"], row["span_end"], row["duration"]) == (1.0, 40.0, 39.0)
+    assert row["n_frames_coarse"] == 390
+
+
+def test_unlabeled_tail_is_outside_the_span():
+    # annotator stopped at 30 s of a 60 s track; the tool keeps going
+    ref = doc([(0, 10, "intro"), (10, 20, "verse"), (20, 30, "chorus"), (30, 60, "unlabeled")])
+    est = doc([(0, 10, "intro"), (10, 20, "verse"), (20, 30, "chorus"), (30, 45, "inst"), (45, 60, "outro")],
+              tool="songformer")
+    row = sev.evaluate_track(ref, est, "songformer")
+    assert row["span_end"] == 30.0
+    for m in sev.METRICS:
+        assert row[m] == pytest.approx(1.0), m
+
+
+def test_interior_unlabeled_is_not_a_cluster():
+    ref = doc([(0, 10, "intro"), (10, 20, "unlabeled"), (20, 30, "outro")])
+    est = doc([(0, 10, "intro"), (10, 15, "verse"), (15, 20, "chorus"), (20, 30, "outro")], tool="songformer")
+    row = sev.evaluate_track(ref, est, "songformer")
+    assert row["pw_f"] == pytest.approx(1.0)
+    assert row["acc_coarse"] == 1.0 and row["n_frames_coarse"] == 200
+    # padding on the estimate side (tool stops 5 s early) is dropped as well
+    est2 = doc([(0, 10, "intro"), (10, 25, "verse")], tool="songformer")
+    row2 = sev.evaluate_track(doc([(0, 10, "intro"), (10, 30, "verse")]), est2, "songformer")
+    assert row2["pw_f"] == pytest.approx(1.0) and row2["acc_coarse"] == 1.0
+
+
+def test_pairwise_matches_mir_eval_without_ignored_frames():
+    import mir_eval
+
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        def rand_seg(labels):
+            b = np.sort(rng.uniform(0, 60, size=int(rng.integers(1, 8))))
+            edges = np.concatenate([[0.0], b, [60.0]])
+            iv = np.stack([edges[:-1], edges[1:]], 1)
+            iv = iv[iv[:, 1] - iv[:, 0] > 0.05]
+            iv[1:, 0] = iv[:-1, 1]
+            iv[0, 0], iv[-1, 1] = 0.0, 60.0
+            return iv, [labels[int(rng.integers(len(labels)))] for _ in iv]
+
+        ri, rl = rand_seg(["a", "b", "c"])
+        ei, el = rand_seg(["x", "y"])
+        got = sev.pairwise_ignoring(ri, rl, ei, el)
+        want = mir_eval.segment.pairwise(ri, rl, ei, el, frame_size=sev.PAIRWISE_FRAME_S)
+        if all(math.isfinite(v) for v in want):
+            assert got == pytest.approx(want)
+
+
+def test_empty_estimate_skipped():
+    est = {"track_id": "t1", "tool": "allin1", "segments": []}
+    row = sev.evaluate_track(doc(REF), est, "allin1")
+    assert row["skip_reason"] == "empty estimate"
+    assert all(math.isnan(row[m]) for m in sev.METRICS)
+    agg = {s["metric"]: s for s in sev.aggregate([row], n_boot=10)}
+    assert agg["hr3_f"]["n_tracks"] == 0
+
+
+def test_all_unlabeled_reference_skipped():
+    row = sev.evaluate_track(doc([(0, 30, "unlabeled")]), doc(REF, tool="songformer"), "songformer")
+    assert row["skip_reason"] == "empty reference"
+
+
+@pytest.mark.parametrize("segments", [
+    [{"start": 0, "end": 15, "label": "intro"}, {"start": 10, "end": 40, "label": "verse"}],  # overlap
+    [{"start": 20, "end": 40, "label": "outro"}, {"start": 0, "end": 20, "label": "intro"}],  # unsorted
+])
+def test_invalid_estimate_rejected(segments):
+    with pytest.raises(ValueError):
+        sev.evaluate_track(doc(REF), {"track_id": "t1", "tool": "allin1", "segments": segments}, "allin1")
