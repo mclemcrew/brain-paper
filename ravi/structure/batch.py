@@ -73,7 +73,7 @@ RAW_DIRNAME = "_raw"
 CONFIG_RELPATH = Path("_run") / "config.json"
 #: meta keys that legitimately change between runs of one configuration (md5_verified
 #: records whether a check ran; the weights themselves are identified by their cache blobs)
-CONFIG_EXCLUDE = frozenset({"run_id", "host", "started_utc", "time_utc", "md5_verified"})
+CONFIG_EXCLUDE = frozenset({"run_id", "host", "started_utc", "time_utc", "md5_verified", "ravi_git_sha", "image_tag", "python"})  # code/image identity is not a result-affecting config; torch/package versions and device are
 #: sanity check: |last segment end - input duration| must be below this (seconds)
 END_TOL_S = 1.0
 

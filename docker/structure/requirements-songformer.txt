@@ -1,5 +1,5 @@
 # SongFormer inference subset of github.com/ASLP-lab/SongFormer @ 139b2aa requirements.txt
-# (same pins; training-only packages such as lightning, wandb, accelerate, gradio dropped).
+# Direct pins match upstream; transitive versions differ (tokenizers 0.21.4 vs 0.21.1, audioread 3.1.0 vs 3.0.1, joblib 1.5.3 vs 1.4.2, pillow 12.2.0 vs 11.1.0). Training-only packages (lightning, wandb, accelerate, gradio) dropped.
 # SongFormer itself is a git checkout in the Dockerfile (no pip package).
 transformers==4.51.1   # MuQ / MusicFM use transformers' Wav2Vec2Conformer encoder
 huggingface-hub==0.30.1
