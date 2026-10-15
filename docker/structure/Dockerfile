@@ -21,7 +21,9 @@
 #    (requirements-lock.txt, 93 packages, no conflicts), so two images would buy nothing.
 # CUDA 12.4 supports the L40S (sm_89) on the g6e box; the DLAMI driver (>= 550) is new enough.
 
-ARG BASE_IMAGE=pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime
+# Pinned by digest (the tag's single linux/amd64 manifest, pushed 2024-07-24): a re-pushed tag
+# cannot change the image under us. Override BASE_IMAGE to try another base.
+ARG BASE_IMAGE=pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime@sha256:393fa73fbcfd290b46483cebc29a284fcc10d5be493e3d4844f9781152c2daa4
 FROM ${BASE_IMAGE}
 
 ARG TORCH_VERSION=2.4.0
@@ -47,9 +49,6 @@ ARG SONGFORMER_REPO=https://github.com/ASLP-lab/SongFormer.git
 ARG SONGFORMER_COMMIT=139b2aa3b14bd1c6d961d0994e9fc975f1ef7fd5
 ARG MUQ_SUBMODULE_COMMIT=28847ea50cd31ac4b8b6a7dacc051ad7d1c7606a
 ARG MUSICFM_SUBMODULE_COMMIT=b83ebedb401bcef639b26b05c0c8bee1dc2dfe71
-
-ARG RAVI_GIT_SHA=unknown
-ARG RAVI_IMAGE_TAG=ravi-structure
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -122,8 +121,7 @@ ENV HF_HOME=/cache/hf \
     SONGFORMER_HOME=/opt/SongFormer \
     SONGFORMER_COMMIT=${SONGFORMER_COMMIT} \
     MADMOM_COMMIT=${MADMOM_COMMIT} \
-    RAVI_GIT_SHA=${RAVI_GIT_SHA} \
-    RAVI_IMAGE_TAG=${RAVI_IMAGE_TAG} \
+    NATTEN_LOG_LEVEL=error \
     PYTHONPATH=/app
 
 # --- Build-time sanity 1: every requirement of the packages WE installed is satisfied.
@@ -175,6 +173,13 @@ EOF
 
 COPY ravi /app/ravi
 WORKDIR /app
+
+# Provenance (recorded in every output's meta). Declared last: they change on every commit, and
+# an ARG used earlier would invalidate the cache of every layer after it (the heavy installs).
+ARG RAVI_GIT_SHA=unknown
+ARG RAVI_IMAGE_TAG=ravi-structure
+ENV RAVI_GIT_SHA=${RAVI_GIT_SHA} \
+    RAVI_IMAGE_TAG=${RAVI_IMAGE_TAG}
 
 ENTRYPOINT ["python", "-m"]
 CMD ["ravi.structure.run_allin1", "--help"]
