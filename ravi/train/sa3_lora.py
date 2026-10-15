@@ -442,20 +442,14 @@ def scan_dataset(cfg: dict) -> dict:
                 check_trigger(text, aug)
             except ValueError:
                 bad_trigger.append(str(txt))
-    try:
-        import soundfile as sf
-    except ImportError:
-        sf = None
     unreadable = []
     for f in files:
-        if sf is None:
-            break
-        try:
-            info = sf.info(str(f))
-            # length after upstream resampling to the model rate (dataset.py:237-239)
-            durations[str(f)] = info.frames * sr / info.samplerate
-        except Exception:  # mp3/opus on old libsndfile: no duration, not fatal
+        frames_sr = audio_frames(f)
+        if frames_sr is None:
             unreadable.append(str(f))
+        else:
+            # length after upstream resampling to the model rate (dataset.py:237-239)
+            durations[str(f)] = frames_sr[0] * sr / frames_sr[1]
     tol = int(0.1 * sr)
     n_long = sum(1 for n in durations.values() if n > sample_size + tol)
     n_short = sum(1 for n in durations.values() if n < sample_size - tol)
@@ -474,6 +468,10 @@ def scan_dataset(cfg: dict) -> dict:
         seconds_median=secs[len(secs) // 2] if secs else None,
         seconds_max=secs[-1] if secs else None,
     )
+    if unreadable:
+        # upstream catches the load error and silently substitutes a random other clip
+        # (dataset.py:313-315), so an unreadable file would just vanish from training
+        raise ValueError(f"{len(unreadable)} audio files are unreadable: {unreadable[:20]}")
     if len(files) < 4:
         raise ValueError("need >= 4 clips: the demo DataLoader uses batch_size=4, drop_last=True (train_lora.py:228-238)")
     if missing_txt or empty_txt:
@@ -501,14 +499,41 @@ def scan_dataset(cfg: dict) -> dict:
     return summary
 
 
+def audio_frames(path: Path) -> tuple[int, int] | None:
+    """(frames, sample_rate) via soundfile, falling back to torchaudio (upstream's loader,
+    dataset.py:235) for formats the bundled libsndfile lacks. None if neither can read it."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.frames > 0 and info.samplerate > 0:
+            return int(info.frames), int(info.samplerate)
+    except Exception:
+        pass
+    try:
+        import torchaudio
+
+        info = torchaudio.info(str(path))
+        if info.num_frames > 0 and info.sample_rate > 0:
+            return int(info.num_frames), int(info.sample_rate)
+    except Exception:
+        pass
+    return None
+
+
 ENV_CHECK = r"""
 import json, sys, importlib.metadata as md
 out = {"python": sys.version.split()[0]}
 import torch
 out.update(torch=torch.__version__, torch_cuda=torch.version.cuda, cuda_available=torch.cuda.is_available())
-if torch.cuda.is_available():
-    out["gpu"] = torch.cuda.get_device_name(0)
-    out["gpu_capability"] = list(torch.cuda.get_device_capability(0))
+out["gpu_count"] = torch.cuda.device_count() if torch.cuda.is_available() else 0
+out["gpus"] = [
+    {"index": i, "name": torch.cuda.get_device_name(i), "capability": list(torch.cuda.get_device_capability(i))}
+    for i in range(out["gpu_count"])
+]
+if out["gpus"]:
+    out["gpu"] = out["gpus"][0]["name"]
+    out["gpu_capability"] = out["gpus"][0]["capability"]
 for pkg in ("flash-attn", "pytorch-lightning", "transformers", "torchaudio", "stable-audio-3"):
     try:
         out[pkg] = md.version(pkg)
@@ -537,7 +562,23 @@ def check_environment(cfg: dict) -> dict:
             "flash-attn not importable (" + env["flash_attn_import"] + "); SA3 Medium requires it "
             "and stable_audio_3/models/transformer.py:22-36 silently disables it"
         )
+    if env.get("gpu_count", 0) > 1:
+        print(
+            f"[ravi] WARNING: {env['gpu_count']} GPUs visible; the trainer is pinned to one "
+            "(CUDA_VISIBLE_DEVICES), see pin_single_gpu", flush=True
+        )
     return env
+
+
+def pin_single_gpu(env: dict) -> None:
+    """Expose exactly one GPU to the child. Upstream builds ``pl.Trainer(devices="auto",
+    strategy="auto")`` (train_lora.py:271-276), which on a multi-GPU box would start DDP,
+    and nothing in this wrapper (checkpoint step offsets, seeds, one Syncer) supports that."""
+    vis = env.get("CUDA_VISIBLE_DEVICES")
+    if vis is None:
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+    elif len([d for d in vis.split(",") if d.strip()]) > 1:
+        raise RuntimeError(f"CUDA_VISIBLE_DEVICES={vis!r} exposes several GPUs; single-GPU training only")
 
 
 def sa3_commit(sa3_root: str) -> str | None:
@@ -1106,6 +1147,7 @@ def run(cfg: dict, dry_run: bool = False) -> int:
         else:
             child_env = dict(os.environ)
             ensure_hf_token(cfg, child_env)
+            pin_single_gpu(child_env)
             ravi_root = str(Path(__file__).resolve().parents[2])
             child_env["PYTHONPATH"] = os.pathsep.join(p for p in (ravi_root, child_env.get("PYTHONPATH")) if p)
             child_env.setdefault("PYTHONUNBUFFERED", "1")

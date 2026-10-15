@@ -403,3 +403,39 @@ def test_exclude_string_split_on_whitespace(tmp_path):
     hp = tmp_path / "hp.json"
     hp.write_text(json.dumps({"exclude": '["a", "b c"]'}))
     assert s.load_config(None, str(hp))["exclude"] == ["a", "b c"]
+
+
+# --------------------------------------------------------------------------- preflight
+
+
+def test_unreadable_audio_is_an_error(tmp_path):
+    write_dataset(tmp_path / "data")
+    (tmp_path / "data" / "broken.wav").write_bytes(b"RIFF....not audio")
+    (tmp_path / "data" / "broken.txt").write_text(FS.join(["rvkr", "x"]))
+    with pytest.raises(ValueError, match="unreadable.*broken.wav"):
+        s.scan_dataset(resolved(tmp_path))
+
+
+def test_preflight_checks_trigger_when_augmenting(tmp_path):
+    write_dataset(tmp_path / "data", caption="rvkr, comma, separated")
+    s.scan_dataset(resolved(tmp_path))  # augmentation off: any caption is fine
+    with pytest.raises(ValueError, match="trigger"):
+        s.scan_dataset(resolved(tmp_path, caption_aug={"enabled": True}))
+
+
+def test_pin_single_gpu():
+    env = {}
+    s.pin_single_gpu(env)
+    assert env["CUDA_VISIBLE_DEVICES"] == "0"
+    env = {"CUDA_VISIBLE_DEVICES": "3"}
+    s.pin_single_gpu(env)
+    assert env["CUDA_VISIBLE_DEVICES"] == "3"
+    with pytest.raises(RuntimeError):
+        s.pin_single_gpu({"CUDA_VISIBLE_DEVICES": "0,1"})
+
+
+def test_child_env_pins_one_gpu(tmp_path, monkeypatch):
+    write_dataset(tmp_path / "data")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _, seen = _run_with_fake_child(tmp_path, monkeypatch, make_cfg(tmp_path))
+    assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "0"
