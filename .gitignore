@@ -11,3 +11,5 @@ node_modules/
 *.egg-info/
 prepared/
 *.wav
+!listening-test/**/*.wav
+manifests/prepared_audio.parquet

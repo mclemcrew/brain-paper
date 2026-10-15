@@ -74,7 +74,10 @@ def _parse_lines(text: str, src: str, issues: list[str] | None) -> list[Segment]
             issues.append(msg)
 
     segs: list[Segment] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+    # Split on "\n" only: str.splitlines() also breaks on \x0c, \x1c etc., which
+    # would turn one corrupt binary line into several.
+    for lineno, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
         if not line.strip():
             continue
         if line.startswith("\\"):  # Audacity spectral-selection continuation line
