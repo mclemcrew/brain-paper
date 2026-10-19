@@ -96,3 +96,72 @@ the section to regenerate) is where structure earns its place.
 Caveats: 2 seeds averaged per region; effect sizes small; key agreement gated to 71 tracks; the
 E6k-with-sections training/prompt pairing matches its training captions, so the prompt-time penalty is
 not a train/test mismatch artefact. Listening test still to run.
+
+## 2026-10-18 — Tier 3 results (same 157 regions × 2 seeds, 103 tracks paired; 109 prompts). `eval/tier3/`
+
+Conditions added: C6k (ID3 genre tokens + BPM), D6k (MiDashengLM auto-captions), and the 2k/4k
+checkpoints of arm B; base and B6k re-used from tier 1 (same seeds, symlinked). Holm within each
+(family, metric, level) over all condition pairs.
+
+### Section regeneration, paired per track vs base (Wilcoxon, n = 103; Holm p in brackets)
+
+| condition | CLAP region sim Δ | MERT region sim Δ | |seam| Δ | beat-grid Δ | key agree Δ (n=71) |
+|---|---|---|---|---|---|
+| C6k (ID3 tags + BPM) | **+0.022 (p 6e-5; Holm .0008)** | +0.005 (p .006; Holm .09) | −0.004 (ns) | −0.003 (ns) | 0 (ns) |
+| B2k | **+0.014 (p .0006; Holm .008)** | **+0.004 (p .003; Holm .04)** | −0.003 (ns) | 0 (ns) | 0 (ns) |
+| D6k (auto-captions) | **+0.013 (p .002; Holm .03)** | +0.002 (p .06) | −0.002 (ns) | −0.004 (ns) | 0 (ns) |
+| B4k | +0.004 (p .10) | +0.001 (ns) | −0.002 (ns) | 0 (ns) | 0 (ns) |
+| B6k | +0.002 (p .27) | +0.002 (p .04; Holm .5) | −0.003 (ns) | −0.002 (p .06) | 0 (ns) |
+| B2k vs B6k | +0.008 (p .015; Holm .15) | +0.001 (ns) | +0.002 (ns) | 0 (ns) | 0 (ns) |
+
+Reading: (a) **Arm C is the best adapter for filling a section** — the only one whose CLAP gain
+survives correction with room to spare, and the largest MERT gain. Its captions are the terse
+"Pop, Fun, Light, 120 bpm" ID3 tags, i.e. the least *descriptive* text; the model keeps leaning on
+the two-sided audio context rather than on the words. (b) **More training on human captions
+reduces region fidelity**: B2k > B4k > B6k monotonically on CLAP sim, and B2k is the only B
+checkpoint that is significantly above base. (c) Seams, beat grid and key are flat for every
+adapter, as in tier 1: coherence at the edges is a property of the base inpainting path.
+Effect sizes remain small next to the anchor spread (CLAP ±0.24).
+
+### Text-to-music (FAD∞/KAD to the training corpus, n = 109 clips; floor = held-out originals)
+
+| condition | FAD∞ (CLAP) | KAD (CLAP) | FAD∞ (MERT) | KAD (MERT) | CLAP text | gen loudness |
+|---|---|---|---|---|---|---|
+| test originals (floor) | 0.055 | 0.80 | 0.61 | 0.58 | 0.283 | — |
+| base | 0.165 | 4.45 | 1.69 | 2.27 | 0.346 | −17.2 LUFS |
+| B2k | 0.151 | 4.25 | **1.00** | **1.20** | 0.309 | −14.8 |
+| B4k | 0.149 | **3.74** | 1.44 | 2.04 | 0.313 | −14.4 |
+| B6k | **0.140** | 3.96 | 1.26 | 1.85 | 0.312 | −14.3 |
+| C6k | 0.157 | 4.12 | 1.28 | 1.73 | 0.326 | −15.5 |
+| D6k | 0.166 | 4.21 | 1.17 | 1.52 | **0.376** | −15.4 |
+
+CLAP-text vs base, paired over prompts: B2k/B4k/B6k −0.040 to −0.042 (all Holm < .001); C6k −0.022
+(p .09); D6k **+0.014 (p .07)**.
+
+Reading: the three caption sources trade off differently. **Human captions (B)** move the output
+closest to the corpus on CLAP distance but cost text adherence. **ID3 tags (C)** are in between on
+both. **Auto-captions (D)** are the only adapter that does *not* lose prompt adherence (if anything
+it gains, as the model was trained on captions written in the same register the test prompts use)
+while still improving MERT distance to the corpus (1.69 → 1.17); on CLAP distance it is no better
+than base. The MERT and CLAP distance rankings disagree (B2k best on MERT, B6k best on CLAP), so no
+single checkpoint "wins" text-to-music; the B2k MERT numbers are the lowest of any adapter and
+match its region-fidelity result, which makes **B2k the best all-round single adapter** and 6k
+steps over-trained for this corpus size (580 tracks × 47 s). Memorisation: one C6k generation
+exceeds the fixed 0.95 CLAP cosine threshold (0.959) but all are below the held-out null p99
+(0.982); no memorisation evidence. Adapters again learn corpus loudness (−14…−15.5 vs base −17.2).
+
+### Answers to the research questions so far
+
+* **RQ1 (structure).** Section regeneration works with every adapter and is driven by the base
+  model's two-sided context; structure *text* in the prompt hurts (tier 1); structure *analysis*
+  (SongFormer) is what finds the section to regenerate.
+* **RQ2 (metadata).** Trigger-only collapses (A). Human captions pull generation toward the corpus
+  most (B) but over-train by 6k steps. ID3 tags preserve section edits best (C). Auto-captions keep
+  prompt adherence best (D). Structure lists add nothing (E).
+* **RQ3 (models).** ACE-Step 1.5 LoRA (tier 1 ACE): raises MERT region sim (+0.019) but lowers
+  CLAP region sim (−0.03) and collapses text-to-music (FAD∞ 0.37–0.39 vs base 0.21); SA3 is the
+  model to serve. YuE dropped (whole-song only, no section edits).
+
+Decision for serving/listening: ship **C, D, B (6k), B3k, A, E** on the endpoint (v1.1.0 artifact)
+so the composer can A/B them; the B2k checkpoint is only on the stopped GPU box's disk
+(`runs/B_tier1/checkpoints/`), to be added to a v1.2.0 artifact when the box is next started.
