@@ -1,0 +1,24 @@
+# All-In-One (allin1 1.1.0, 2023-10-10; github.com/mir-aidj/all-in-one @ 18e78903).
+# The last upstream release; the repo has had no commits since. See run_allin1.py docstring.
+allin1==1.1.0
+# allin1's declared deps (pyproject.toml). Versions chosen to coexist with SongFormer.
+demucs==4.0.1          # Sept 2023, what allin1 1.1.0 was released against (sdist only).
+                       # NOT 4.1.0 (2026-07-11): new audio I/O stack, unvetted for this use.
+librosa==0.11.0
+hydra-core==1.3.2
+omegaconf==2.3.0
+huggingface-hub==0.30.1
+matplotlib==3.10.1
+# demucs 4.0.1 requirements_minimal.txt
+dora-search
+einops==0.8.1
+julius==0.2.7
+lameenc
+openunmix
+pyyaml
+# madmom runtime dep (madmom itself is built from git in the Dockerfile:
+#   CPJKU/madmom @ 27f032e8947204902c675e5e341a3faf5dc86dae, --no-build-isolation, Cython 3.0.12)
+mido==1.3.3
+# NATTEN is installed from its GitHub release wheel in the Dockerfile:
+#   natten==0.17.4+torch240cu124 (allin1 needs the legacy natten1dqkrpb/natten1dav ops,
+#   removed in 0.17.5; there is no 0.17.4 Linux wheel on PyPI).

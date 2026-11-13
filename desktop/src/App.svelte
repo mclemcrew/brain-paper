@@ -185,6 +185,9 @@
   let modelReady = $derived(
     studio?.models.find((m: any) => m.id === project?.model_id)?.ready ?? false,
   );
+  let activeModel = $derived(studio?.models.find((m: any) => m.id === project?.model_id));
+  let backendTerms = $state<Record<string, boolean>>({});
+  let canEdit = $derived(activeModel?.capabilities?.includes("edit") ?? false);
   let active = $derived(
     studio?.jobs.find((j: any) =>
       ["queued", "running", "cancelling"].includes(j.status),
@@ -953,9 +956,11 @@
                       onchange={(e) => {
                         adapter = "";
                         trainingAdapter = "";
-                        void save({ model_id: e.currentTarget.value });
+                        strength = 1;
+                        const next = studio.models.find((m: any) => m.id === e.currentTarget.value);
+                        void save({ model_id: e.currentTarget.value, ...(next?.backend ? {profile: "32gb"} : {}) });
                       }}
-                      >{#each studio.models.filter((m: any) => m.id !== "ace-step") as m}<option
+                      >{#each studio.models as m}<option
                           value={m.id}>{m.name}</option
                         >{/each}</select
                     ></label
@@ -1130,7 +1135,7 @@
                   /></label
                 >
               </div>
-              <label
+              {#if !activeModel?.backend}<label
                 >Influence of personal version, {strength}<input
                   type="range"
                   min="0"
@@ -1138,7 +1143,7 @@
                   step="0.05"
                   bind:value={strength}
                 /></label
-              >
+              >{/if}
             </details>
             <button
               class="primary"
@@ -1208,12 +1213,12 @@
                   >
                 </div>
                 <button
-                  disabled={!!active || !prompt.trim() || !modelReady}
+                  disabled={!!active || !prompt.trim() || !modelReady || !canEdit}
                   onclick={() => job("edit")}>Rework selection</button
                 >
                 <p class="muted">
-                  Audio outside the selection is preserved. Crossfades stay
-                  inside its boundaries.
+                  {#if canEdit}Audio outside the selection is preserved. Crossfades stay
+                  inside its boundaries.{:else}Passage replacement is not available for this model in this build. You can generate and export new sketches.{/if}
                 </p>
                 <details>
                   <summary>Create a MIDI draft</summary>
@@ -1434,7 +1439,7 @@
                 )?.download_gb} GB. Internet is needed for this download; training
                 and generation run locally.
               </p>{/if}
-            <ol class="download-instructions">
+            {#if !guided || !activeModel?.backend}<ol class="download-instructions">
               <li>
                 <strong>Read the terms in your browser</strong>
                 <p>
@@ -1480,7 +1485,7 @@
                   descriptions without a model.
                 </p>
               </li>
-            </ol>
+            </ol>{/if}
             <details>
               <summary>If Hugging Face asks you to sign in</summary>
               <p>
@@ -1529,17 +1534,21 @@
                         : m.reason}
                   </p>
                   <small>{m.validation}</small>
+                  {#if m.backend}<p>About {m.download_gb} GB. Requires the 32 GB+ workload profile.</p>
+                    <p><a href={m.license_url} target="_blank" rel="noreferrer">Read {m.name} model terms</a></p>
+                    <label class="check"><input type="checkbox" bind:checked={backendTerms[m.id]} /> I have read and accept this model's terms.</label>
+                  {/if}
                 </div>
-                {#if m.id !== "ace-step"}<button
+                {#if m.installable !== false}<button
                     disabled={!project ||
                       !!active ||
-                      !accepted ||
+                      !(m.backend ? backendTerms[m.id] : accepted) ||
                       busy ||
                       m.ready}
                     onclick={async () => {
                       await job("install", {
                         model_id: m.id,
-                        license_accepted: accepted,
+                        license_accepted: m.backend ? backendTerms[m.id] : accepted,
                         hf_token: hfToken,
                       });
                       hfToken = "";

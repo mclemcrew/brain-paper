@@ -30,10 +30,19 @@ MODELS = {
                   "codec_key": "s", "minimum_profile": "8gb", "download_gb": 2.8},
     "sa3-medium": {"name": "Stable Audio 3 Medium", "dit": "medium", "codec": "same-l",
                    "codec_key": "l", "minimum_profile": "16gb", "download_gb": 9.5},
+    "ace-step-xl": {"name": "ACE-Step 1.5 XL", "backend": "ace",
+                    "minimum_profile": "32gb", "download_gb": 21.5,
+                    "license_url": "https://huggingface.co/ACE-Step/acestep-v15-xl-base",
+                    "supported": ["prepare", "train", "generate"], "inference_steps": 50},
+    "yue2": {"name": "YuE2-3B", "backend": "yue2", "minimum_profile": "32gb",
+             "download_gb": 7.8, "license_url": "https://huggingface.co/m-a-p/YuE2-3B",
+             "supported": ["prepare", "train", "generate"], "inference_steps": 32},
 }
 
 def weight_files(model_id: str) -> list[str]:
     m = MODELS[model_id]
+    if m.get("backend"):
+        raise ValueError("Optional backends have their own pinned model packs")
     return [f"dit_{m['dit']}_f16.npz", f"dit_{m['dit']}-base_f16.npz",
             f"same_{m['codec_key']}_encoder_f32.npz", f"same_{m['codec_key']}_decoder_f32.npz",
             "t5gemma_f16.npz"]
@@ -49,6 +58,18 @@ def catalog(model_dir: Path, runtime: Path | None) -> list[dict]:
     hw = hardware()
     result = []
     for key, model in MODELS.items():
+        if model.get("backend"):
+            from .backends import readiness, runtime_config
+            reason = ("Native Apple Silicon is required." if not hw["apple_silicon"] else
+                      "Mac training implementation is still being validated." if not model["supported"] else
+                      readiness(model_dir.parent, key))
+            try: installable = bool(model["supported"] and runtime_config(model_dir.parent, key))
+            except (ValueError, KeyError, OSError): installable = False
+            result.append({"id": key, **model, "ready": reason is None, "reason": reason,
+                           "missing": [], "validation": "Experimental · Mac feasibility and listening pending",
+                           "installable": installable,
+                           "capabilities": model["supported"] if reason is None else []})
+            continue
         missing = [f for f in weight_files(key) if not (model_dir / f).is_file()]
         reason = ("Native MLX needs Apple Silicon." if not hw["apple_silicon"] else
                   "The bundled MLX runtime is missing." if not runtime or not runtime.is_dir() else
@@ -56,7 +77,4 @@ def catalog(model_dir: Path, runtime: Path | None) -> list[dict]:
         result.append({"id": key, **model, "ready": reason is None, "reason": reason,
                        "missing": missing, "validation": "Experimental · physical 8 GB validation pending",
                        "capabilities": ["prepare", "train", "generate", "edit"] if reason is None else []})
-    result.append({"id": "ace-step", "name": "ACE-Step 1.5", "ready": False,
-                   "reason": "Mac training and adapter quality validation pending; not enabled in this pilot.",
-                   "capabilities": [], "validation": "Not validated"})
     return result

@@ -1,0 +1,7 @@
+# Torch family. Provided by the base image pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime
+# (torch 2.4.0 is SongFormer's own pin: requirements.txt torch==2.4.0 / torchaudio==2.4.0).
+# The Dockerfile installs any missing member from https://download.pytorch.org/whl/cu124
+# and never lets pip replace them (everything else is installed with --no-deps).
+torch==2.4.0
+torchaudio==2.4.0
+torchvision==0.19.0   # x-clip (a MuQ dependency) imports torchvision

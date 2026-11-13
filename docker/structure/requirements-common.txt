@@ -1,0 +1,7 @@
+# ravi runtime needed by ravi.structure.{batch,schema,run_*} (subset of pyproject.toml).
+pandas==2.2.3
+pyarrow==19.0.1
+soundfile==0.13.1
+tqdm==4.67.1
+numpy==1.25.0   # SongFormer pin; allin1/madmom/demucs work with it
+scipy==1.15.2   # SongFormer pin; madmom@27f032e needs scipy>=1.13

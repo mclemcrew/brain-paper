@@ -84,20 +84,60 @@ def write_render(path, audio, sample_rate=44100):
         "raw_sample_peak": peak, "applied_gain": gain,
         "gain_db": 20 * math.log10(gain), "export": "float WAV; sample-peak headroom, no hard clipping"})
 
+def _incomplete_bytes(cache_dir):
+    """Bytes written so far to huggingface_hub's in-progress blob(s) under cache_dir."""
+    total = 0
+    for part in Path(cache_dir).glob("models--*/blobs/*.incomplete"):
+        try: total += part.stat().st_size
+        except OSError: pass
+    return total
+
+
+def _watch_download(cache_dir, name, index, count, expected, stop, interval=1.0):
+    """Report within-file progress while hf_hub_download runs in the main thread.
+
+    The library only returns when a file is complete, so without this the bar sits at
+    index/count for the whole file; the first file of a pack is the multi-gigabyte DiT.
+    """
+    last = -1
+    while not stop.wait(interval):
+        done = _incomplete_bytes(cache_dir)
+        if done == last: continue
+        last = done
+        if expected:
+            frac = min(done / expected, 0.999)
+            msg = f"Downloading {name} · {done / 1e9:.2f} of {expected / 1e9:.2f} GB"
+        else:
+            frac = 0.0
+            msg = f"Downloading {name} · {done / 1e9:.2f} GB"
+        announce(msg, progress=(index + frac) / count)
+
+
 def install(spec):
     # Plain HTTP supports predictable timeout/retry and resumable downloads.
     os.environ["HF_HUB_DISABLE_XET"] = "1"
+    import threading
     from huggingface_hub import HfApi, hf_hub_download
     root = Path(spec["model_dir"])
     root.mkdir(parents=True, exist_ok=True)
     repo = "stabilityai/stable-audio-3-optimized"
-    # Resolve once, so all files in a pack belong to the same revision.
-    revision = HfApi().model_info(repo).sha
+    # Resolve once, so all files in a pack belong to the same revision; file sizes drive the progress bar.
+    info = HfApi().model_info(repo, files_metadata=True)
+    revision = info.sha
+    sizes = {s.rfilename: s.size for s in (info.siblings or []) if getattr(s, "size", None)}
+    cache_dir = root / ".download-cache"
+    files = weight_files(spec["model_id"])
     records = {}
-    for i, name in enumerate(weight_files(spec["model_id"])):
-        announce(f"Downloading {name}", progress=i / len(weight_files(spec["model_id"])))
-        downloaded = Path(hf_hub_download(repo, f"MLX/{name}", revision=revision,
-                                        cache_dir=str(root / ".download-cache")))
+    for i, name in enumerate(files):
+        expected = sizes.get(f"MLX/{name}")
+        announce(f"Downloading {name}", progress=i / len(files))
+        stop = threading.Event()
+        watcher = threading.Thread(target=_watch_download, args=(cache_dir, name, i, len(files), expected, stop), daemon=True)
+        watcher.start()
+        try:
+            downloaded = Path(hf_hub_download(repo, f"MLX/{name}", revision=revision, cache_dir=str(cache_dir)))
+        finally:
+            stop.set(); watcher.join(timeout=5)
         dst = root / name
         tmp = dst.with_suffix(".partial")
         # A real file, not a symlink into a disposable external cache.
@@ -234,9 +274,8 @@ def infer(spec):
     runtime(spec)
     m = MODELS[spec["model_id"]]
     output = Path(spec["job_dir"]) / "render.wav"
-    prompt = spec["prompt"]
-    if spec.get("adapter_path") and spec.get("trigger") and float(spec.get("strength", 1)) > 0:
-        prompt = f"{spec['trigger']}, {prompt}" if prompt else spec["trigger"]
+    from .backends import effective_prompt
+    prompt = effective_prompt(spec)
     args = ["--dit", m["dit"], "--decoder", m["codec"], "--prompt", prompt,
             "--seconds", spec["seconds"], "--seed", spec["seed"], "--steps", 8,
             "--cfg", 1.0, "--apg", 1.0, "--init-noise-level", 1.0, "--dit-dtype", "fp16",
@@ -298,12 +337,14 @@ def publish_audio(spec, source):
     rel = f"renders/{spec['id']}.wav"
     target = store.asset_path(spec["project_id"], rel)
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    try: os.link(source, target)
+    except OSError: shutil.copyfile(source, target)
     asset = {"id": spec["id"], "path": rel, "name": spec.get("prompt", "Variation")[:80],
              "kind": spec["kind"], "created": time.time(), "model_id": spec["model_id"],
              "adapter_id": spec.get("adapter_id"), "seed": spec["seed"], "prompt": spec["prompt"],
              "source_path": spec.get("source_path"), "region": [spec.get("start"), spec.get("end")],
-             "runtime_commit": UPSTREAM_COMMIT, **waveform(target)}
+             "runtime_commit": spec.get("backend", {}).get("source_revision", UPSTREAM_COMMIT),
+             "inference_steps": spec.get("inference_steps", 8), **waveform(target)}
     levels = Path(spec["job_dir"]) / "render.levels.json"
     if levels.exists(): asset["render_levels"] = json.loads(levels.read_text())
     atomic_json(Path(spec["job_dir"]) / "result.json", asset)
@@ -367,10 +408,40 @@ def install_tagger(spec):
 
 def main():
     spec = json.loads(Path(sys.argv[1]).read_text())
+    if spec["stage"] not in ("install", "install_tagger"):
+        from .compute_control import require_compute_unpaused
+        require_compute_unpaused(spec["root"])
+    if spec.get("backend") and spec["stage"] in ("encode", "train", "infer"):
+        from .source_provenance import verify_wrapper_source
+        verify_wrapper_source(spec.get("wrapper_source"), Path(__file__).resolve().parents[2])
     if spec["stage"] not in ("install", "install_tagger"): offline()
+    # One Metal worker across different Studio stores and command-line runners.
+    # The file descriptor stays live until this worker process exits.
+    if spec["stage"] in ("encode", "train", "infer", "analyze", "transcribe"):
+        import fcntl
+        import tempfile
+        metal_lock = open(Path(tempfile.gettempdir()) / f"ravi-studio-metal-{os.getuid()}.lock", "a")
+        try: fcntl.flock(metal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another Studio worker is using this Mac. Wait for it to finish.")
     Path(spec["job_dir"]).mkdir(parents=True, exist_ok=True)
     os.chdir(spec["job_dir"])
     started = time.monotonic()
+    if spec.get("backend") and spec["stage"] == "install":
+        from .backends import download
+        download(spec["model_id"], spec["backend"]["model_dir"], os.environ.get("HF_TOKEN"))
+        announce("Model installed", progress=1)
+        return
+    if spec.get("backend") and spec["stage"] in ("encode", "train", "infer"):
+        if spec["model_id"] == "ace-step-xl":
+            from . import ace_backend as backend
+        elif spec["model_id"] == "yue2":
+            from . import yue_backend as backend
+        else:
+            raise ValueError("Optional backend is not implemented")
+        getattr(backend, spec["stage"])(spec)
+        announce("Stage complete", elapsed_seconds=time.monotonic()-started)
+        return
     {"install": install, "prepare": prepare, "encode": encode, "train": train,
      "infer": infer, "transcribe": transcribe, "analyze": analyze, "install_tagger": install_tagger}[spec["stage"]](spec)
     announce("Stage complete", elapsed_seconds=time.monotonic()-started)

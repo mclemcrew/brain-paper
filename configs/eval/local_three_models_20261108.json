@@ -1,0 +1,26 @@
+{
+  "study_id": "local-three-models-20261108",
+  "question": "Does local adaptation improve perceived usefulness as a musical sketch?",
+  "hardware": "Apple M4 Pro, 48 GiB; Mac-only training and generation",
+  "training_source": ".local-studio/v5-medium-human-20261105/project-frozen.json",
+  "training_condition": "Existing human caption plus genre; authorized, not composer-reviewed",
+  "selection_seed": 20261108,
+  "development_families": 4,
+  "evaluation_families": 8,
+  "render_seconds": 30,
+  "render_seeds": [61108, 61109],
+  "training_seed": 42,
+  "models": {
+    "sa3-medium": {"steps": 10000, "checkpoints": [2000, 4000, 6000, 8000, 10000], "hours": 7},
+    "ace-step-xl": {"steps": 2000, "checkpoints": [250, 500, 1000, 2000], "hours": 6},
+    "yue2": {"steps": 1000, "checkpoints": [100, 250, 500, 1000], "hours": 6}
+  },
+  "selection_rule": "Development only: mean usefulness, then mean prompt fit, then fewer defects, then earlier checkpoint. Original remains a final comparator even if every adapter is worse.",
+  "primary_outcome": "Within-model keep preference: A, B, equal, or neither",
+  "secondary_outcomes": ["usefulness_1_to_5", "prompt_fit_1_to_5", "audible_defects", "comments"],
+  "analysis_unit": "Brief/alternate family; average repeated seeds within family",
+  "limitations": ["One composer listener", "One training seed per model", "Model-specific training objectives and sampling", "No DAW productivity or broader-user claim"],
+  "owner": "Michael Clemens",
+  "operator": "Codex under explicit implementation authorization",
+  "authorization": "User requested implementation of the three-model Mac-only plan, including training on the existing 100-recording human-caption selection."
+}

@@ -95,7 +95,8 @@ def configured_jobs(tmp_path, monkeypatch):
     store = Store(tmp_path)
     p = store.create('Test')
     p = store.update(p['id'], {'model_id': 'sa3-small', 'profile': '8gb'})
-    monkeypatch.setattr('ravi.local.jobs.catalog', lambda *a: [{'id':'sa3-small', 'ready':True}])
+    monkeypatch.setattr('ravi.local.jobs.catalog', lambda *a: [{'id':'sa3-small', 'ready':True,
+        'capabilities':['prepare', 'train', 'generate', 'edit']}])
     monkeypatch.setattr('ravi.local.jobs.hardware', lambda: {'memory_gb':48, 'available_gb':30})
     monkeypatch.setattr('ravi.local.jobs.threading.Thread.start', lambda _: None)
     monkeypatch.setattr('ravi.local.metadata.readiness', lambda _: {'ready':True})
@@ -108,6 +109,21 @@ def test_generation_records_actual_sampling_steps(tmp_path, monkeypatch):
     spec = json.loads((jobs.root/job['id']/'request.json').read_text())
     assert job['steps'] == job['inference_steps'] == spec['steps'] == spec['inference_steps'] == 8
     assert 'trigger' not in spec
+
+
+def test_training_request_retains_extended_checkpoint_schedule(tmp_path, monkeypatch):
+    jobs,p=configured_jobs(tmp_path,monkeypatch)
+    schedule=[1000,2000,4000,6000,8000,10000]
+    job=jobs.submit({'project_id':p['id'],'kind':'train','steps':10000,'checkpoint_steps':schedule})
+    spec=json.loads((jobs.root/job['id']/'request.json').read_text())
+    assert spec['checkpoint_steps']==schedule and spec['steps']==10000
+
+
+@pytest.mark.parametrize('schedule', [[10001],[0],[True],[1000.5]])
+def test_training_rejects_invalid_checkpoint_schedule(tmp_path,monkeypatch,schedule):
+    jobs,p=configured_jobs(tmp_path,monkeypatch)
+    with pytest.raises(ValueError,match='Checkpoint steps'):
+        jobs.submit({'project_id':p['id'],'kind':'train','steps':10000,'checkpoint_steps':schedule})
 
 
 @pytest.mark.parametrize('trained_recipe,expected', [(training_recipe('8gb'), TRIGGER),
