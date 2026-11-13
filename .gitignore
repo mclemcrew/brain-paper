@@ -17,3 +17,11 @@ manifests/chroma_cache.npz
 data/arms/
 runs_local/
 structure/
+.local-runtime/
+.local-studio/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/resources/
+.build/
+desktop/src-tauri/gen/
